@@ -1,27 +1,56 @@
 module LatePropagation
 
-// Late propagation: a change reaches some copies of a clone class but not the
-// others, and the copies left behind are changed later.
-
+// Late propagation using matched copy paths and OmniCCG content hashes.
 import List;
+import Set;
 import Genealogy;
 
-data Finding = finding(int diverged, int propagated);  // indices into the lineage's versions
+data Finding = finding(int diverged, int propagated, bool converged, list[str] laggingFiles);
 
-// At an Inconsistent version some copies changed (the leading ones, with new
-// code) and the others kept their code (the lagging ones). Late propagation:
-// at the first later version where a lagging copy's code changes, the leading
-// copies keep theirs, so only the copies left behind were changed.
-list[Finding] latePropagation(Lineage versions) {
+set[str] changedKeys(Transition t) = {m.key| m <- t.matches, m.beforeHash != m.afterHash};
+
+set[str] unchangedKeys(Transition t) = {m.key| m <- t.matches, m.beforeHash == m.afterHash};
+
+bool allKeysPresent(Transition t, set[str] keys)
+    = t.matchable && size({m.key| m <- t.matches, m.key in keys}) == size(keys);
+
+// Finding indices name the snapshots reached by the divergence and
+// propagation transitions.
+list[Finding] latePropagation(Lineage lineage) {
+    ts = transitions(lineage);
     findings = [];
-    for (i <- [1..size(versions)], versions[i].change == "Inconsistent") {
-        leading = hashes(versions[i]) - hashes(versions[i - 1]);
-        lagging = hashes(versions[i]) & hashes(versions[i - 1]);
-        for (j <- [i + 1..size(versions)], !(lagging <= hashes(versions[j]))) {
-            if (versions[j].evolution != "Subtract" && leading <= hashes(versions[j])) {
-                findings += finding(i, j);
+    
+    if (size(ts) < 2)
+        return findings;
+    for (i <- [0..size(ts) - 1]) {
+        divergence = ts[i];
+        leading = changedKeys(divergence);
+        lagging = unchangedKeys(divergence);
+        
+        if (size(leading) > 0 && size(lagging) > 0) {
+            participants = leading + lagging;
+            searching = true;
+            
+            if (i + 1 < size(ts)) {
+                for (j <- [i + 1..size(ts) - 1]) {
+                    later = ts[j];
+                    if (searching) {
+                        if (!allKeysPresent(later, participants)) {
+                            searching = false;
+                        }
+                        else {
+                            changedLagging = [m | m <- later.matches, m.key in lagging, m.beforeHash != m.afterHash];
+                            
+                            if (size(changedLagging) > 0) {
+                                afterHashes = {m.afterHash| m <- later.matches, m.key in participants};
+                                laggingFiles = [m.afterFile | m <- divergence.matches, m.key in lagging];
+                                findings += finding(divergence.toIndex, later.toIndex, size(afterHashes) == 1, laggingFiles);
+                                searching = false;
+                            }
+                        }
+                    }
+                }
             }
-            break;
         }
     }
     return findings;

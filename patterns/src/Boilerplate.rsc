@@ -1,31 +1,29 @@
 module Boilerplate
 
-// Boiler-plating due to language in-expressiveness (Kapser and Godfrey,
-// "Cloning Considered Harmful" Considered Harmful, 2006): copies that are
-// "closely located in the software system, either in the same file or in the
-// same subsystem" and "will be expected to evolve very closely". Their code
-// differs a little, for example only in a data type.
-//
-// From OmniCCG's genealogy alone: all copies, at every version, are in the
-// same directory; at the latest version they are not identical; and they
-// changed together at least once and never some of them alone. (Similar method names, the paper's other sign,
-// are not in OmniCCG's output.)
-
+// Operational co-location/synchronized-evolution heuristic. It identifies
+// candidates; it cannot prove why the code was duplicated.
 import List;
 import Set;
 import Genealogy;
 
 bool isBoilerplate(Lineage lineage) {
     versions = perCommit(lineage);
-    changes = [change(versions[i - 1], versions[i]) | i <- [1..size(versions)]];
-    return size({directory(c.file) | v <- versions, c <- v.copies}) == 1
-        && size(hashes(versions[-1])) > 1
-        && "Consistent" in changes
-        && "Inconsistent" notin changes;
+    if (size(versions) < 2)
+        return false;
+    ts = transitions(versions);
+    if (ts == [])
+        return false;
+    allMatchable = size([t | t <- ts, !t.matchable]) == 0;
+    directories = {directory(c.file)| v <- versions, c <- v.copies};
+    lastVersion = versions[size(versions) - 1];
+    latestHashes = {c.hash| c <- lastVersion.copies};
+    consistent = size([t | t <- ts, t.changePattern == "Consistent"]);
+    inconsistent = size([t | t <- ts, t.changePattern == "Inconsistent"]);
+    
+    return allMatchable && size(directories) == 1 && size(latestHashes) > 1 && consistent > 0 && inconsistent == 0;
 }
 
-// The number of commits where every copy changed.
 int changedTogether(Lineage lineage) {
-    versions = perCommit(lineage);
-    return size([i | i <- [1..size(versions)], change(versions[i - 1], versions[i]) == "Consistent"]);
+    ts = transitions(perCommit(lineage));
+    return size([t | t <- ts, t.matchable, t.changePattern == "Consistent"]);
 }

@@ -1,12 +1,8 @@
 module Patterns
 
-// Detects the clone patterns in OmniCCG's ccg_data.xml, prints them, and writes
-// patterns.html next to it.
-//
-//   java -jar rascal-shell-stable.jar Patterns <results-folder>   (run from patterns/)
-
 import IO;
 import List;
+import String;
 import Genealogy;
 import LatePropagation;
 import Boilerplate;
@@ -18,28 +14,70 @@ int main(list[str] args) {
     }
     loc results = |file:///| + args[0];
     lineages = readLineages(results + "ccg_data.xml");
-
-    late = [<l, f> | l <- lineages, f <- latePropagation(l)];
-    println("Late propagation: <size(late)>");
-    for (<l, f> <- late) {
-        println("  <files(l[f.propagated])>");
-        println("    diverged at commit #<l[f.diverged].nr> (<l[f.diverged].commit>), " +
-                "caught up at #<l[f.propagated].nr> (<l[f.propagated].commit>)");
+    
+    lateCount = size([f | l <- lineages, f <- latePropagation(l)]);
+    boiler = [l | l <- lineages, isBoilerplate(l)];
+    
+    println("Late propagation findings:");
+    println(lateCount);
+    for (l <- lineages) {
+        for (f <- latePropagation(l)) {
+            laggingText = intercalate(", ", f.laggingFiles);
+            divergedVersion = l[f.diverged];
+            propagatedVersion = l[f.propagated];
+            
+            println("Lagging copies:");
+            println(laggingText);
+            println("Diverged at version:");
+            println(divergedVersion.nr);
+            println(divergedVersion.commit);
+            println("Propagated at version:");
+            println(propagatedVersion.nr);
+            println(propagatedVersion.commit);
+            println("Exact-hash convergence:");
+            println(f.converged);
+        }
     }
-
-    boiler = sort([l | l <- lineages, isBoilerplate(l)],
-                  bool (Lineage a, Lineage b) { return changedTogether(a) > changedTogether(b); });
-    println("Boiler-plating: <size(boiler)>");
+    
+    println("Boiler-plating candidates:");
+    println(size(boiler));
     for (l <- boiler) {
-        println("  <files(l[-1])>: changed together <changedTogether(l)> time(s)");
+        lastVersion = l[size(l) - 1];
+        println(files(lastVersion));
+        println("Consistent transitions:");
+        println(changedTogether(l));
     }
-
-    page = writeReport(results, size(lineages), [
-        ("id": "late-propagation", "name": "Late propagation", "findings":
-            [("versions": lineageJson(l), "diverged": f.diverged, "propagated": f.propagated) | <l, f> <- late]),
-        ("id": "boilerplate", "name": "Boiler-plating", "findings":
-            [("versions": lineageJson(l)) | l <- boiler])
-    ]);
-    println("\nIn <size(lineages)> clone lineages. Report: <page.path>");
+    
+    page
+        = writeReport(
+              results,
+              size(lineages),
+              [
+                  (
+                  "id"       : "late-propagation",                      
+                  "name"     : "Late propagation",                      
+                  "findings" : [(
+                                "versions"     : lineageJson(l),    
+                                "transitions"  : transitionsJson(l),
+                                "diverged"     : f.diverged,        
+                                "propagated"   : f.propagated,      
+                                "converged"    : f.converged,       
+                                "laggingFiles" : f.laggingFiles     
+                                )
+                               | l <- lineages, f <- latePropagation(l)]
+                  ),
+                  (
+                  "id"       : "boilerplate",                                      
+                  "name"     : "Boiler-plating candidates",                        
+                  "findings" : [("versions"    : lineageJson(l),   
+                                 "transitions" : transitionsJson(l)) | l <- boiler]
+                  )
+              ]
+          );
+    
+    println("Clone lineages:");
+    println(size(lineages));
+    println("Report:");
+    println(page.path);
     return 0;
 }
