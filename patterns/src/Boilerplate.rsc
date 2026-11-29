@@ -1,29 +1,18 @@
 module Boilerplate
 
-// Operational co-location/synchronized-evolution heuristic. It identifies
-// candidates; it cannot prove why the code was duplicated.
+// Boiler-plating due to language in-expressiveness (Kapser and Godfrey, 2006),
+// per clone pair: copies in the same directory that are kept in step by hand.
+// An operational heuristic: it finds candidates, not why the code was copied.
 import List;
-import Set;
 import Genealogy;
+import Pairs;
 
-bool isBoilerplate(Lineage lineage) {
-    versions = perCommit(lineage);
-    if (size(versions) < 2)
-        return false;
-    ts = transitions(versions);
-    if (ts == [])
-        return false;
-    allMatchable = size([t | t <- ts, !t.matchable]) == 0;
-    directories = {directory(c.file)| v <- versions, c <- v.copies};
-    lastVersion = versions[size(versions) - 1];
-    latestHashes = {c.hash| c <- lastVersion.copies};
-    consistent = size([t | t <- ts, t.changePattern == "Consistent"]);
-    inconsistent = size([t | t <- ts, t.changePattern == "Inconsistent"]);
-    
-    return allMatchable && size(directories) == 1 && size(latestHashes) > 1 && consistent > 0 && inconsistent == 0;
-}
+// In the same directory and a clone pair in every version; changed together at
+// least once and never one alone; not identical in the last version.
+bool isBoilerplate(PairHistory h)
+    = all(pv <- h.versions, pv.clone, directory(pv.a.file) == directory(pv.b.file))
+    && togetherSteps(h) != []
+    && [s | s <- steps(h), changedA(h, s) != changedB(h, s)] == []
+    && lastVersion(h).a.hash != lastVersion(h).b.hash;
 
-int changedTogether(Lineage lineage) {
-    ts = transitions(perCommit(lineage));
-    return size([t | t <- ts, t.matchable, t.changePattern == "Consistent"]);
-}
+int changedTogether(PairHistory h) = size(togetherSteps(h));

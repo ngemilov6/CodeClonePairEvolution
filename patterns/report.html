@@ -8,9 +8,11 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
 <style>
 :root {
+  color-scheme: light dark;
   --bg: #f5f7f9; --surface: #ffffff; --ink: #18202b; --muted: #5e6b7a; --rule: #dce2e8;
   --track: #8a97a6; --diverge: #b86e00; --diverge-tint: rgba(201, 120, 0, .10);
   --sync: #0f8a6e; --sync-tint: rgba(15, 138, 110, .13);
+  --del: #b3261e; --del-tint: rgba(179, 38, 30, .10); --only: #2c5fc9; --only-tint: rgba(44, 95, 201, .11);
   --sans: "IBM Plex Sans", system-ui, sans-serif; --mono: "IBM Plex Mono", ui-monospace, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -18,6 +20,7 @@
     --bg: #12171d; --surface: #1a2129; --ink: #e6ebf0; --muted: #93a1b0; --rule: #2a333d;
     --track: #6f7d8c; --diverge: #e9a23b; --diverge-tint: rgba(233, 162, 59, .12);
     --sync: #3cc29e; --sync-tint: rgba(60, 194, 158, .14);
+    --del: #ff8a80; --del-tint: rgba(255, 138, 128, .13); --only: #8ab0ff; --only-tint: rgba(138, 176, 255, .15);
   }
 }
 * { box-sizing: border-box; }
@@ -58,6 +61,40 @@ h3 { font-size: 1.1rem; font-weight: 600; margin: 0 0 6px; overflow-wrap: anywhe
 .chart text.sha { font-size: 11px; }
 .chart text.tag { font: 600 11px var(--sans); }
 
+.chart svg { cursor: pointer; }
+
+.viewer { border-top: 1px solid var(--rule); margin-top: 20px; padding-top: 16px; }
+.bar, .bar [role="group"] { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.bar { gap: 10px 18px; }
+.bar .name { color: var(--muted); font-size: 14px; }
+.bar button { font: 13px var(--mono); color: var(--ink); background: var(--surface); border: 1px solid var(--track);
+  border-radius: 6px; padding: 2px 10px; min-block-size: 30px; min-inline-size: 30px; cursor: pointer; }
+.bar button[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--surface); }
+.bar button:focus-visible, pre.code:focus-visible { outline: 2px solid var(--sync); outline-offset: 2px; }
+.bar button.d, .bar button.s { border-block-end-width: 4px; }
+.bar button.d { border-block-end-color: var(--diverge); } .bar button.s { border-block-end-color: var(--sync); }
+.says { margin: 14px 0 4px; max-width: 75ch; } .says b { font-weight: 600; }
+.legend { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+.legend span { margin-right: 16px; padding-inline-start: 8px; border-inline-start: 4px solid; }
+.panes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 14px; }
+.pane { border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; min-width: 0; }
+.pane h4 { margin: 0; padding: 10px 12px; font: 500 13px/1.4 var(--mono); border-block-end: 1px solid var(--rule);
+  background: var(--bg); overflow-wrap: anywhere; }
+.pane h4 small { display: block; font-weight: 400; font-size: 12px; color: var(--muted); }
+pre.code { margin: 0; padding: 8px 0; max-block-size: 460px; overflow: auto; font: 12.5px/1.6 var(--mono); tab-size: 4; }
+pre.code code { font: inherit; display: block; inline-size: max-content; min-inline-size: 100%; }
+.l { display: block; padding-inline: 8px 12px; border-inline-start: 4px solid transparent; white-space: pre; }
+.l i { display: inline-block; font-style: normal; text-align: end; color: var(--muted); user-select: none; }
+.l i.n { inline-size: 4ch; } .l i.m { inline-size: 2ch; margin-inline-end: 1ch; }
+.l.add { background: var(--mark-tint); border-color: var(--mark); }
+.l.del { background: var(--del-tint); border-color: var(--del); }
+.l.only { background: var(--only-tint); border-color: var(--only); }
+.l.gap { background: none; } .l.gap::after { content: " "; }
+.l.add mark, .l.del mark, .l.only mark { color: inherit; background: none; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+.kw { color: var(--only); } .str { color: var(--sync); } .com { color: var(--muted); }
+@media (hover: hover) { .bar button:hover { border-color: var(--ink); } }
+@media (forced-colors: active) { .bar button[aria-pressed="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; } }
+
 details { margin-top: 8px; }
 summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
 @media (max-width: 640px) {
@@ -74,26 +111,32 @@ summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
   <p class="path" id="path"></p>
   <nav id="nav" aria-label="Patterns"></nav>
   <p class="keys">
-    Each line is one copy of a cloned fragment, followed across the commits where its clone class changed.<br>
+    Each line is one copy of a cloned fragment, followed across the commits where its clone class changed.
+    Choose a commit, or click one in the chart, to see the code.<br>
     <span class="key"><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5" fill="var(--ink)"/></svg>code changed</span>
     <span class="key"><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="var(--surface)" stroke="var(--track)" stroke-width="2"/></svg>unchanged</span>
     <span class="key"><svg width="22" height="14" aria-hidden="true"><rect width="22" height="14" rx="2" fill="var(--diverge-tint)"/></svg>copies out of sync</span>
-    <span class="key"><svg width="22" height="14" aria-hidden="true"><rect width="22" height="14" rx="2" fill="var(--sync-tint)"/></svg>all copies changed together</span>
+    <span class="key"><svg width="22" height="14" aria-hidden="true"><rect width="22" height="14" rx="2" fill="var(--sync-tint)"/></svg>both copies changed together</span>
   </p>
   <div id="patterns"></div>
 </main>
 
+<script type="application/json" id="code">__CODE__</script>
 <script type="application/json" id="data">__DATA__</script>
 <script>
+const CODE = JSON.parse(document.getElementById("code").textContent);
 const DATA = JSON.parse(document.getElementById("data").textContent);
 const ABOUT = {
   "late-propagation":
-    "A change reached some copies of a cloned fragment but not the others, and the copies left behind " +
-    "were changed later. Until then the copies behaved differently, which is how clones cause bugs.",
+    "One copy of a clone pair changed without the other, and the copy left behind was changed later to " +
+    "catch up. Until then the copies behaved differently, which is how clones cause bugs.",
   "boilerplate":
-    "Copies in the same file or directory that differ a little, for example only in a type, and that are " +
+    "Clone pairs in the same file or directory that differ a little, for example only in a type, and that are " +
     "always changed together, never one alone. Kapser and Godfrey call this boiler-plating due to language " +
     "in-expressiveness: code the language can't express once, kept in step by hand.",
+  "divergence":
+    "Clone pairs that stay clones but evolve separately: at least twice, one copy changed without the other, " +
+    "and the other never caught up. This can be intended.",
 };
 const SHOWN = 10;  // findings shown before "Show more"
 const COL = 72, ROW = 44, HEAD = 52, PAD = 36;
@@ -113,12 +156,209 @@ const html = (tag, cls, text) => {
 const plural = (n, word, words = word + "s") => `${n} ${n === 1 ? word : words}`;
 const copies = n => plural(n, "copy", "copies");
 
-// Name each copy by its file and its order in that file, so it can be followed across versions.
-function keyed(version) {
-  const seen = {};
-  return [...version.copies]
-    .sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start)
-    .map(c => { seen[c.file] = (seen[c.file] || 0) + 1; return [`${c.file}#${seen[c.file]}`, c]; });
+// The two copies of a pair, always in the same order.
+const keyed = version => version.copies.map((c, i) => [i, c]);
+
+const base = file => file.split("/").pop();
+const codeOf = copy => {
+  const text = CODE[`${copy.file}\t${copy.hash}`];
+  return text === undefined ? null : text.split("\n");
+};
+
+// Line diff (longest common subsequence), ignoring indentation: same, del (only in a) or add (only in b).
+function diff(a, b) {
+  const x = a.map(t => t.trim()), y = b.map(t => t.trim());
+  const L = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1));
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--)
+      L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out = [];
+  let i = 0, j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && x[i] === y[j]) out.push({ t: "same", i: i++, j: j++ });
+    else if (i < a.length && (j === b.length || L[i + 1][j] >= L[i][j + 1])) out.push({ t: "del", i: i++ });
+    else out.push({ t: "add", j: j++ });
+  }
+  return out;
+}
+
+// The part of `text` that differs from `other`, as [from, to], when the lines are alike enough to compare.
+function changedPart(text, other) {
+  const lead = t => t.length - t.trimStart().length;
+  const s = lead(text), o = lead(other), A = text.trim(), B = other.trim();
+  let p = 0, q = 0;
+  while (p < A.length && p < B.length && A[p] === B[p]) p++;
+  while (q < A.length - p && q < B.length - p && A[A.length - 1 - q] === B[B.length - 1 - q]) q++;
+  return p + q >= Math.min(A.length, B.length) / 2 && p + q < A.length ? [s + p, s + A.length - q] : null;
+}
+
+const JAVA = /(\/\/.*$|\/\*.*?(?:\*\/|$))|("(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])+')|\b(abstract|assert|boolean|break|byte|case|catch|char|class|continue|default|do|double|else|enum|extends|final|finally|float|for|if|implements|import|instanceof|int|interface|long|native|new|null|package|private|protected|public|return|short|static|super|switch|synchronized|this|throw|throws|transient|true|false|try|var|void|volatile|while)\b/g;
+
+function highlight(parent, text) {
+  let at = 0;
+  for (const m of text.matchAll(JAVA)) {
+    parent.append(text.slice(at, m.index), html("span", m[1] ? "com" : m[2] ? "str" : "kw", m[0]));
+    at = m.index + m[0].length;
+  }
+  parent.append(text.slice(at));
+}
+
+// One line of code: its number, its mark (+, − or ≠) and its text, with the changed part underlined.
+function codeLine(number, text, cls = "", mark = "", part = null) {
+  const line = html("span", `l ${cls}`.trim());
+  line.append(html("i", "n", number === null ? "" : String(number)), html("i", "m", mark));
+  if (part) {
+    highlight(line, text.slice(0, part[0]));
+    line.append(html("mark", "", text.slice(...part)));
+    highlight(line, text.slice(part[1]));
+  } else highlight(line, text);
+  return line;
+}
+
+// The code of a copy with what changed since its previous version. Deleted and added runs are paired line by line.
+function changeLines(copy, before) {
+  const now = codeOf(copy), old = codeOf(before);
+  if (!now || !old) return null;
+  const ops = diff(old, now), lines = [];
+  for (let k = 0; k < ops.length;) {
+    if (ops[k].t === "same") { lines.push(codeLine(copy.start + ops[k].j, now[ops[k].j])); k++; continue; }
+    const dels = [], adds = [];
+    while (k < ops.length && ops[k].t !== "same") { (ops[k].t === "del" ? dels : adds).push(ops[k]); k++; }
+    dels.forEach((op, n) => lines.push(codeLine(null, old[op.i], "del", "−", adds[n] ? changedPart(old[op.i], now[adds[n].j]) : null)));
+    adds.forEach((op, n) => lines.push(codeLine(copy.start + op.j, now[op.j], "add", "+", dels[n] ? changedPart(now[op.j], old[dels[n].i]) : null)));
+  }
+  return lines;
+}
+
+// Both copies, aligned line by line, with the lines only one of them has.
+function compareLines(a, b) {
+  const x = codeOf(a), y = codeOf(b);
+  if (!x || !y) return [null, null];
+  const ops = diff(x, y), left = [], right = [];
+  const gap = () => codeLine(null, "", "gap");
+  for (let k = 0; k < ops.length;) {
+    if (ops[k].t === "same") {
+      left.push(codeLine(a.start + ops[k].i, x[ops[k].i])); right.push(codeLine(b.start + ops[k].j, y[ops[k].j])); k++; continue;
+    }
+    const dels = [], adds = [];
+    while (k < ops.length && ops[k].t !== "same") { (ops[k].t === "del" ? dels : adds).push(ops[k]); k++; }
+    for (let n = 0; n < Math.max(dels.length, adds.length); n++) {
+      const i = dels[n] && dels[n].i, j = adds[n] && adds[n].j, both = dels[n] && adds[n];
+      left.push(dels[n] ? codeLine(a.start + i, x[i], "only", "≠", both ? changedPart(x[i], y[j]) : null) : gap());
+      right.push(adds[n] ? codeLine(b.start + j, y[j], "only", "≠", both ? changedPart(y[j], x[i]) : null) : gap());
+    }
+  }
+  return [left, right];
+}
+
+// One tab stop, arrow keys between the buttons: focusgroup where supported, else by hand.
+function rove(bar) {
+  if ("focusGroup" in HTMLElement.prototype) return;
+  const items = [...bar.querySelectorAll("button")];
+  items.forEach((b, i) => (b.tabIndex = i ? -1 : 0));
+  bar.addEventListener("focusin", ({ target }) => {
+    if (items.includes(target)) items.forEach(b => (b.tabIndex = b === target ? 0 : -1));
+  });
+  bar.addEventListener("keydown", e => {
+    const at = items.indexOf(document.activeElement), n = items.length;
+    const rtl = getComputedStyle(bar).direction === "rtl";
+    const to = { ArrowRight: at + (rtl ? -1 : 1), ArrowLeft: at + (rtl ? 1 : -1), Home: 0, End: n - 1 }[e.key];
+    if (at < 0 || to === undefined) return;
+    e.preventDefault();
+    items[(to + n) % n].focus();
+  });
+}
+
+// The code of the pair at one commit. `role(c)`: the pattern's part in column c, as [class, sentence], or null.
+function viewer(V, versions, changed, role, similarity, onPick) {
+  const box = html("div", "viewer");
+  const bar = html("div", "bar");
+  bar.setAttribute("role", "toolbar");
+  bar.setAttribute("aria-label", "Code view");
+  bar.setAttribute("focusgroup", "toolbar wrap");
+  const group = name => {
+    const g = html("div");
+    g.setAttribute("role", "group");
+    g.setAttribute("aria-label", name);
+    g.append(html("span", "name", name));
+    bar.append(g);
+    return g;
+  };
+  const button = (g, text, cls, onClick) => {
+    const b = html("button", cls, text);
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    g.append(b);
+    return b;
+  };
+  let col = 0, mode = "changes";
+  const commits = group("Commit"), shows = group("Show");
+  const commitButtons = V.map((v, c) => {
+    const part = role(c), b = button(commits, `#${v.nr}`, part ? part[0] : "", () => select(c));
+    b.title = v.commit + (part ? `: ${part[1].replace(/<[^>]+>/g, "")}` : "");
+    return b;
+  });
+  const modeButtons = { changes: button(shows, "Changes in this commit", "", () => setMode("changes")),
+                        compare: button(shows, "Differences between the copies", "", () => setMode("compare")) };
+  const says = html("p", "says"), legend = html("p", "legend"), panes = html("div", "panes");
+  says.setAttribute("role", "status");
+  box.append(bar, says, legend, panes);
+
+  function setMode(m) { mode = m; draw(); }
+  function select(c) { col = c; onPick(c); draw(); }
+
+  function draw() {
+    commitButtons.forEach((b, c) => b.setAttribute("aria-pressed", String(c === col)));
+    for (const [m, b] of Object.entries(modeButtons)) b.setAttribute("aria-pressed", String(m === mode));
+    const pair = V[col].copies, moved = [0, 1].map(r => changed(r, col)), part = role(col);
+    const name = r => base(pair[0].file) === base(pair[1].file)
+      ? `the copy at line ${pair[r].start} of ${base(pair[r].file)}` : base(pair[r].file);
+    says.replaceChildren(html("b", "", `#${V[col].nr} (${V[col].commit}): `),
+      col === 0 ? "the first analysed version of this pair. "
+      : moved[0] && moved[1] ? "both copies changed. "
+      : moved[0] || moved[1] ? `only ${name(moved[0] ? 0 : 1)} changed; ${name(moved[0] ? 1 : 0)} stayed the same. `
+      : "neither copy changed. ");
+    if (part) says.append(html("b", part[0], part[1]));
+    const sim = similarity && similarity[col];
+    says.append(sim ? ` NiCad similarity: ${sim}%.` : " NiCad did not report them as a clone pair here.");
+
+    const color = part ? (part[0] === "d" ? "diverge" : "sync") : moved[0] !== moved[1] ? "diverge" : "sync";
+    const key = (css, text) => { const k = html("span", "", text); k.style.borderColor = `var(--${css})`; return k; };
+    legend.replaceChildren(...(mode === "compare" ? [key("only", "≠ differs from the other copy")]
+      : moved[0] || moved[1] ? [key(color, "+ added in this commit"), key("del", "− removed in this commit")] : []));
+    legend.hidden = !legend.childNodes.length;
+
+    const compared = mode === "compare" ? compareLines(pair[0], pair[1]) : null;
+    panes.replaceChildren(...pair.map((copy, r) => {
+      const pane = html("section", "pane"), head = html("h4", "", base(copy.file));
+      const state = col === 0 ? "first version" : moved[r] ? `changed since #${V[col - 1].nr}` : `unchanged since #${V[col - 1].nr}`;
+      head.append(html("small", "", `lines ${copy.start}–${copy.end}, ${state}`), html("small", "", copy.file));
+      pane.style.setProperty("--mark", `var(--${color})`);
+      pane.style.setProperty("--mark-tint", `var(--${color}-tint)`);
+      const pre = html("pre", "code"), code = html("code");
+      pre.tabIndex = 0;
+      pre.setAttribute("role", "region");
+      pre.setAttribute("aria-label", `Code of ${base(copy.file)} at #${V[col].nr}`);
+      const text = codeOf(copy);
+      const lines = compared ? compared[r]
+        : moved[r] ? changeLines(copy, V[col - 1].copies[r])
+        : text && text.map((t, n) => codeLine(copy.start + n, t));
+      if (lines) code.append(...lines);
+      else code.append(html("span", "l", "The code was not saved. Run OmniCCG again to see it."));
+      pre.append(code);
+      pane.append(head, pre);
+      return pane;
+    }));
+    const pres = [...panes.querySelectorAll("pre")];
+    if (compared) pres.forEach((p, r) => p.addEventListener("scroll", () => { pres[1 - r].scrollTop = p.scrollTop; }));
+    // Bring the first mark into view inside its own box, without moving the page.
+    requestAnimationFrame(() => pres.forEach(p => {
+      const hit = p.querySelector(".add, .del, .only");
+      if (hit && hit.offsetTop > p.offsetTop + p.clientHeight - 40) p.scrollTop = hit.offsetTop - p.offsetTop - 60;
+    }));
+  }
+  rove(bar);
+  return { box, select };
 }
 
 // One finding: a heading, a sentence, and the copies as tracks over the lineage's versions.
@@ -136,7 +376,8 @@ function render(f, kind) {
   versions.forEach(v => v.forEach((_, k) => { if (!rows.includes(k)) rows.push(k); }));
   const at = (r, c) => versions[c] && versions[c].get(r);
   const changed = (r, c) => c > 0 && at(r, c) && at(r, c - 1) && at(r, c).hash !== at(r, c - 1).hash;
-  const late = kind === "late-propagation";
+  const late = kind === "late-propagation", apart = kind === "divergence";
+  const separate = apart ? V.map((v, c) => f.separate.includes(v.nr) ? c : -1).filter(c => c >= 0) : [];
   const d = column(f.diverged), p = column(f.propagated);
   const lagging = late ? rows.filter(r => at(r, d) && at(r, d - 1) && !changed(r, d)) : [];
   // Columns where every copy changed: no hash of the commit before is still there (OmniCCG's rule).
@@ -145,7 +386,7 @@ function render(f, kind) {
   const focus = late ? p : V.length - 1;  // the version whose line numbers the labels show
 
   const card = html("article");
-  card.append(html("h3", "", [...new Set(rows.map(r => r.replace(/#\d+$/, "").split("/").pop()))].join(", ")));
+  card.append(html("h3", "", [...new Set(V[0].copies.map(c => base(c.file)))].join(", ")));
   const story = html("p", "story");
   if (late) {
     const leading = rows.filter(r => changed(r, d)).length;
@@ -153,12 +394,21 @@ function render(f, kind) {
       `At <b class="d">commit #${V[d].nr}</b> (${V[d].commit}), ${copies(leading)} changed ` +
       `and ${lagging.length} stayed behind. ${plural(V[p].nr - V[d].nr, "commit")} later, at ` +
       `<b class="s">commit #${V[p].nr}</b> (${V[p].commit}), the ${lagging.length === 1 ? "copy" : "copies"} left behind changed too.`;
+  } else if (apart) {
+    story.innerHTML =
+      `One copy changed without the other <b class="d">${plural(separate.length, "time")}</b> ` +
+      `(at ${separate.map(c => "#" + V[c].nr).join(", ")}), and they never caught up.`;
   } else {
     const commits = together.map(c => V[c].nr);
     const dir = V[focus].copies[0].file.split("/").slice(0, -1).join("/") || ".";
     story.innerHTML =
       `${copies(V[focus].copies.length)} in <b>${dir}</b>, changed together ` +
       `<b class="s">${plural(commits.length, "time")}</b> (at ${commits.map(n => "#" + n).join(", ")}) and never one alone.`;
+  }
+  const similarity = f.similarity && groups.map(g => f.similarity[g.idx[g.idx.length - 1]]);
+  if (f.similarity) {
+    const sim = s => s ? `${s}%` : "not a clone pair";
+    story.append(` NiCad similarity: ${sim(f.similarity[0])} at first, ${sim(f.similarity[f.similarity.length - 1])} at #${V[V.length - 1].nr}.`);
   }
   card.append(story);
 
@@ -178,6 +428,7 @@ function render(f, kind) {
   const width = PAD * 2 + (V.length - 1) * COL, height = HEAD + rows.length * ROW;
   const svg = el("svg", { width, height, role: "img", "aria-label": late
     ? `${rows.length} copies over ${V.length} versions; diverged at commit ${V[d].nr}, caught up at commit ${V[p].nr}`
+    : apart ? `${rows.length} copies over ${V.length} versions; changed separately ${separate.length} times`
     : `${rows.length} copies over ${V.length} versions; all changed together ${together.length} times` });
   const x = c => PAD + c * COL, y = i => HEAD + i * ROW + ROW / 2;
   const band = (from, to, fill) => svg.append(el("rect",
@@ -188,6 +439,8 @@ function render(f, kind) {
   if (late) {
     band(d, p, "var(--diverge-tint)"); band(p, p, "var(--sync-tint)");
     tag(d, "diverged", "var(--diverge)"); tag(p, "caught up", "var(--sync)");
+  } else if (apart) {
+    separate.forEach(c => { band(c, c, "var(--diverge-tint)"); tag(c, "separate", "var(--diverge)"); });
   } else {
     together.forEach(c => { band(c, c, "var(--sync-tint)"); tag(c, "together", "var(--sync)"); });
   }
@@ -208,7 +461,7 @@ function render(f, kind) {
       const copy = at(r, c);
       if (!copy) return;
       const ch = changed(r, c);
-      const color = late && ch && c === d ? "var(--diverge)" : ch && ((late && c === p && behind) || (!late && together.includes(c)))
+      const color = ch && ((late && c === d) || separate.includes(c)) ? "var(--diverge)" : ch && ((late && c === p && behind) || (!late && !apart && together.includes(c)))
         ? "var(--sync)" : "var(--ink)";
       const dot = ch ? el("circle", { cx: x(c), cy: y(i), r: 6, fill: color })
                      : el("circle", { cx: x(c), cy: y(i), r: 5, fill: "var(--surface)", stroke: "var(--track)", "stroke-width": 2 });
@@ -218,17 +471,30 @@ function render(f, kind) {
     });
   });
 
+  const role = c => late && c === d ? ["d", "The copies diverge here."]
+    : late && c === p ? ["s", `${base(at(lagging[0], c).file)} catches up here.`]
+    : separate.includes(c) ? ["d", `Separate change ${separate.indexOf(c) + 1} of ${separate.length}.`]
+    : !late && !apart && together.includes(c) ? ["s", "The copies change together here."] : null;
+  const picked = el("rect", { y: 1, width: COL - 4, height: height - 2, rx: 6, fill: "none", stroke: "var(--ink)", "stroke-width": 1.5 });
+  svg.append(picked);
+  const view = viewer(V, versions, changed, role, similarity, c => picked.setAttribute("x", x(c) - COL / 2 + 2));
+  svg.addEventListener("click", e => {
+    const c = Math.round((e.clientX - svg.getBoundingClientRect().left - PAD) / COL);
+    if (c >= 0 && c < V.length) view.select(c);
+  });
+  view.select(late ? d : apart ? separate[0] : together[0] ?? V.length - 1);
+
   const chart = html("div", "chart");
   chart.append(svg);
   tracks.append(chart);
-  card.append(tracks);
+  card.append(tracks, view.box);
   return card;
 }
 
 const folder = DATA.results.replace(/\/+$/, "").split("/");
 const repo = folder[folder.length - 1] === "clone-results" ? folder[folder.length - 2] : folder[folder.length - 1];
 document.title = `Clone patterns in ${repo}`;
-document.getElementById("lede").textContent = `${repo}: ${plural(DATA.lineages, "clone lineage")} analysed.`;
+document.getElementById("lede").textContent = `${repo}: ${plural(DATA.pairs, "clone pair")} in ${plural(DATA.lineages, "clone lineage")} analysed.`;
 document.getElementById("path").textContent = DATA.results;
 
 const nav = document.getElementById("nav"), list = document.getElementById("patterns");
