@@ -42,6 +42,19 @@ cd ~/code/dnsjava
 ../CodeClonePairEvoution/run.sh . --first 50
 ```
 
+### Repository size data
+
+To append GitHub's repository size in KB to an input CSV, use `--repo-size`.
+The original columns are preserved, and the output is written beside the input
+with `_with_repo_size` in its filename:
+
+```bash
+python3 repo_data_scraper.py "/path/to/repositories.csv" --repo-size
+```
+
+Set `GITHUB_TOKEN` to a GitHub access token to increase the API rate limit for
+large lists.
+
 ### Which commits
 
 By default, every commit is analysed. That takes about 2–3 seconds per commit, so for a first try, limit the commits:

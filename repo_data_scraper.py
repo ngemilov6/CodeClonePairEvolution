@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write Java language percentages for repositories in a CSV."""
+"""Fetch Java percentages or repository sizes for repositories in a CSV."""
 
 import argparse
 import csv
@@ -32,10 +32,10 @@ def repository_name(github_url):
     return "/".join(parts)
 
 
-def fetch_languages(repo, token=None):
-    """Fetch GitHub's language byte counts for one repository."""
+def fetch_github_data(path, token=None):
+    """Fetch a repository resource from GitHub's REST API."""
     request = Request(
-        f"{GITHUB_API}/{repo}/languages",
+        f"{GITHUB_API}/{path}",
         headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": "repo-data-scraper",
@@ -66,12 +66,29 @@ def fetch_languages(repo, token=None):
     except (URLError, TimeoutError, json.JSONDecodeError) as error:
         raise GitHubAPIError(f"request failed: {error}") from error
 
-    if not isinstance(data, dict) or any(
+    if not isinstance(data, dict):
+        raise GitHubAPIError("GitHub returned an unexpected response")
+    return data
+
+
+def fetch_languages(repo, token=None):
+    """Fetch GitHub's language byte counts for one repository."""
+    data = fetch_github_data(f"{repo}/languages", token)
+    if any(
         not isinstance(language, str) or not isinstance(size, int)
         for language, size in data.items()
     ):
         raise GitHubAPIError("GitHub returned an unexpected language response")
     return data
+
+
+def fetch_repository_size(repo, token=None):
+    """Fetch GitHub's repository size in kilobytes."""
+    data = fetch_github_data(repo, token)
+    size = data.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise GitHubAPIError("GitHub returned an unexpected repository size")
+    return size
 
 
 def java_percentage(languages):
@@ -83,7 +100,7 @@ def java_percentage(languages):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Write a one-column CSV of Java percentages for repositories."
+        description="Fetch Java percentages or GitHub repository sizes for a CSV."
     )
     parser.add_argument(
         "csv_path",
@@ -101,29 +118,48 @@ def main():
         "-o",
         "--output",
         type=Path,
-        help="output CSV path (default: java_percentages.csv beside the input CSV)",
+        help="output CSV path (default: chosen automatically beside the input CSV)",
+    )
+    parser.add_argument(
+        "--repo-size",
+        action="store_true",
+        help="append GitHub's repository size in KB instead of writing Java percentages",
     )
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be a positive integer")
 
-    output_path = args.output or args.csv_path.with_name("java_percentages.csv")
+    default_output_name = (
+        f"{args.csv_path.stem}_with_repo_size.csv"
+        if args.repo_size
+        else "java_percentages.csv"
+    )
+    output_path = args.output or args.csv_path.with_name(default_output_name)
     if output_path.resolve() == args.csv_path.resolve():
         parser.error("output path must be different from the input CSV")
 
     token = os.environ.get("GITHUB_TOKEN")
     processed = 0
     failed = 0
-    percentages = []
+    output_rows = []
+    output_header = []
     try:
         with args.csv_path.open(encoding="utf-8-sig", newline="") as csv_file:
             reader = csv.DictReader(csv_file)
             if not reader.fieldnames or "Github URL" not in reader.fieldnames:
                 raise SystemExit("CSV must contain a 'Github URL' column.")
+            if args.repo_size and "Repository size (KB)" in reader.fieldnames:
+                raise SystemExit("CSV already contains a 'Repository size (KB)' column.")
+            output_header = (
+                reader.fieldnames + ["Repository size (KB)"]
+                if args.repo_size
+                else ["Java percentage"]
+            )
 
             for line_number, row in enumerate(reader, start=2):
                 if args.limit is not None and processed + failed >= args.limit:
                     break
+                input_values = [row.get(field, "") for field in reader.fieldnames]
                 try:
                     repo = repository_name(row.get("Github URL") or "")
                     print(
@@ -131,19 +167,31 @@ def main():
                         file=sys.stderr,
                         flush=True,
                     )
-                    languages = fetch_languages(repo, token)
-                    percentages.append([java_percentage(languages)])
+                    if args.repo_size:
+                        result = fetch_repository_size(repo, token)
+                        output_rows.append(input_values + [result])
+                    else:
+                        languages = fetch_languages(repo, token)
+                        output_rows.append([java_percentage(languages)])
                     processed += 1
                 except ValueError as error:
                     print(f"CSV line {line_number}: {error}", file=sys.stderr)
-                    percentages.append([""])
+                    output_rows.append(
+                        input_values + [""]
+                        if args.repo_size
+                        else [""]
+                    )
                     failed += 1
                 except GitHubAPIError as error:
                     print(
                         f"CSV line {line_number} ({row.get('Github URL', '')}): {error}",
                         file=sys.stderr,
                     )
-                    percentages.append([""])
+                    output_rows.append(
+                        input_values + [""]
+                        if args.repo_size
+                        else [""]
+                    )
                     failed += 1
     except KeyboardInterrupt:
         raise SystemExit(
@@ -156,13 +204,13 @@ def main():
     try:
         with output_path.open("w", encoding="utf-8-sig", newline="") as output_file:
             writer = csv.writer(output_file)
-            writer.writerow(["Java percentage"])
-            writer.writerows(percentages)
+            writer.writerow(output_header)
+            writer.writerows(output_rows)
     except OSError as error:
         raise SystemExit(f"Could not write output file {output_path}: {error}") from error
 
     print(
-        f"Wrote {len(percentages)} rows to {output_path} "
+        f"Wrote {len(output_rows)} rows to {output_path} "
         f"({processed} processed, {failed} failed).",
         file=sys.stderr,
     )
