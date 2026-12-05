@@ -3,8 +3,9 @@
 Finds clone evolution patterns in the history of a Java repository.
 
 1. [OmniCCG](https://doi.org/10.5281/zenodo.18344305), using its bundled NiCad 6.2, goes through the repository's commits and builds a **clone genealogy**: every clone class and how its copies changed from commit to commit.
-2. A small Rascal project (`patterns/`) reads that genealogy and detects two patterns: **late propagation** and **boiler-plating**.
-3. The results are printed and written to an HTML page, which opens in your browser.
+2. NiCad runs Type 1, Type 2, Type 3-1, and Type 3-2 detection on each selected commit. The matched pairs and their commit-specific source snippets are saved separately.
+3. A small Rascal project (`patterns/`) reads that genealogy and detects **late propagation** and **boiler-plating**.
+4. The clone pairs and pattern findings are written to an HTML report, which opens in your browser.
 
 ## Setup (once)
 
@@ -57,7 +58,7 @@ large lists.
 
 ### Which commits
 
-By default, every commit is analysed. That takes about 2–3 seconds per commit, so for a first try, limit the commits:
+By default, every commit is analysed. Type-specific detection adds four NiCad passes per commit, so a full run can take longer than the genealogy-only run. For a first try, limit the commits:
 
 | Option | Analyses |
 |---|---|
@@ -70,15 +71,16 @@ By default, every commit is analysed. That takes about 2–3 seconds per commit,
 
 ### Where the results go
 
-They go to `<repo-dir>/clone-results/`, or to `--out DIR`:
+They go to `results/<repo-name>/` in this project folder, or to `--out DIR`:
 
 | File | Contents |
 |---|---|
 | `ccg_data.xml` | OmniCCG's clone genealogy, which the patterns are detected from |
 | `ccg_metrics.xml` | OmniCCG's metrics, such as clone density and how many lineages are still alive |
+| `clone_pairs.json` | Type 1/2/3 clone pairs for each selected commit, with source snippets |
 | `patterns.html` | the report |
 
-Git will list `clone-results/` in the analysed repository as untracked. Add it to that repository's `.gitignore` if you don't want to see it.
+The generated `results/` folder is ignored by this project's Git configuration, so report data stays out of commits.
 
 ### Rerun only the pattern detection
 
@@ -86,11 +88,11 @@ OmniCCG is the slow part, and its result is saved. To detect the patterns again 
 
 ```bash
 ./run.sh <repo-dir> --patterns-only
-./run.sh <repo-dir>/clone-results --patterns-only    # or give the results folder itself
+./run.sh results/<repo-name> --patterns-only         # or give the results folder itself
 ./run.sh <repo-dir> --out DIR --patterns-only        # if the full run used --out
 ```
 
-This takes a few seconds. A full run deletes the previous `ccg_data.xml` first, so `--patterns-only` never works on a result from an earlier run.
+This takes a few seconds. A full analysis clears its previous result files before starting. `--patterns-only` uses the latest saved outputs; on results created before type collection was added, the report will explicitly say that type-specific details are missing.
 
 ## The patterns
 
@@ -113,7 +115,9 @@ It's detected when all of these hold:
 
 ### Reading the report
 
-The report has one section per pattern and one card per case. Each line on a card is one copy, followed across the commits where its clone class changed:
+The report includes **Type-1**, **Type-2**, **Type3-a**, and **Type3-b** tabs, corresponding to NiCad's Type 1, Type 2, Type 3-1 (near-miss exact), and Type 3-2 (near-miss renamed) configurations. Click a tab to show commits with matching pairs; expand a commit to view its pairs, or click **Close** to clear the selected type and hide its panel. Commits without pairs are omitted. Because the configurations overlap, each pair is assigned once in precedence order: Type-1, Type-2, Type3-a, then Type3-b. Type 4 is not run. The report also shows the clone analysis duration.
+
+The report also has one section per pattern and one card per case. Each line on a card is one copy, followed across the commits where its clone class changed:
 - A filled dot means the copy's code changed at that commit; a hollow dot means it didn't.
 - For late propagation, an amber band runs from the commit where the copies diverged to the one where they caught up, and the copy left behind is dashed.
 - For boiler-plating, green bands mark the commits where all copies changed together.
@@ -134,6 +138,7 @@ Hover over a dot for the file, lines and commit.
 install.sh          setup
 run.sh              OmniCCG, then the pattern detection, then the report
 clone_evo.py        runs OmniCCG on a fresh clone of the repository (--first/--last, --out)
+clone_details.py    runs per-commit NiCad type checks and collects source snippets
 patterns/           the Rascal project
   src/Patterns.rsc        entry point: runs the detections, prints them, writes the report
   src/Genealogy.rsc       reads ccg_data.xml; writes patterns.html from report.html

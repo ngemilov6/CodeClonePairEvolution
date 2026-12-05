@@ -2,5 +2,8 @@
 __pycache__/
 vendor/
 clone-results/
+/results/
 rascal-shell-stable.jar
 target/
+
+elemento/

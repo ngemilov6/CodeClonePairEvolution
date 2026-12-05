@@ -22,9 +22,10 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 var(--sans); }
-main { max-width: 1100px; margin: 0 auto; padding: 48px 16px 80px; }
+main { width: 100%; padding: 40px 24px 80px; }
 h1 { font-size: 2.4rem; line-height: 1.1; font-weight: 600; margin: 0 0 12px; letter-spacing: -.01em; }
 .lede { font-size: 1.15rem; margin: 0 0 6px; }
+.duration { color: var(--muted); margin: 0 0 6px; }
 .path { font: 13px var(--mono); color: var(--muted); margin: 0 0 24px; overflow-wrap: anywhere; }
 nav { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 24px; }
 nav a { color: var(--ink); text-decoration: none; border: 1px solid var(--rule); background: var(--surface);
@@ -60,10 +61,32 @@ h3 { font-size: 1.1rem; font-weight: 600; margin: 0 0 6px; overflow-wrap: anywhe
 
 details { margin-top: 8px; }
 summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
+.clone-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 20px 0 14px; }
+.clone-tab-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.clone-tab { display: inline-flex; gap: 8px; align-items: center; padding: 8px 14px;
+             border: 1px solid var(--rule); border-radius: 8px; background: var(--surface);
+             color: var(--ink); font: 500 15px var(--sans); cursor: pointer; }
+.clone-close-tab { color: var(--muted); }
+.clone-tab[aria-selected="true"] { border-color: var(--sync); background: var(--sync); color: #fff; }
+.clone-tab:focus-visible { outline: 2px solid var(--sync); outline-offset: 2px; }
+.clone-tab-count { font: 12px var(--mono); }
+.clone-tab-panel[hidden] { display: none; }
+.clone-commit { margin: 8px 0; }
+.clone-commit > summary { color: var(--ink); font-weight: 600; border-bottom: 1px solid var(--rule); }
+.clone-commit[open] > summary { margin-bottom: 12px; }
+.clone-commit-count { margin-left: 12px; color: var(--muted); font: 12px var(--mono); font-weight: 400; }
+.clone-pair { padding: 18px; margin: 12px 0 0; }
+.clone-type { border: 1px solid var(--rule); border-radius: 999px; padding: 2px 9px; font-size: 13px; }
+.source-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.source-panel { min-width: 0; }
+.source-panel h4 { font: 500 13px var(--mono); overflow-wrap: anywhere; margin: 0 0 6px; }
+.source-code { overflow-x: auto; overflow-y: hidden; margin: 0; padding: 14px; border: 1px solid var(--rule);
+               border-radius: 6px; background: var(--bg); font: 12px/1.5 var(--mono); white-space: pre; }
 @media (max-width: 640px) {
   h1 { font-size: 1.9rem; }
   article { padding: 16px; }
   .tracks { grid-template-columns: 120px 1fr; }
+  .source-grid { grid-template-columns: 1fr; }
 }
 </style>
 </head>
@@ -71,8 +94,9 @@ summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
 <main>
   <h1>Clone patterns</h1>
   <p class="lede" id="lede"></p>
+  <p class="duration" id="duration"></p>
   <p class="path" id="path"></p>
-  <nav id="nav" aria-label="Patterns"></nav>
+  <nav id="nav" aria-label="Report sections"></nav>
   <p class="keys">
     Each line is one copy of a cloned fragment, followed across the commits where its clone class changed.<br>
     <span class="key"><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5" fill="var(--ink)"/></svg>code changed</span>
@@ -86,6 +110,7 @@ summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
 <script type="application/json" id="data">__DATA__</script>
 <script>
 const DATA = JSON.parse(document.getElementById("data").textContent);
+const CLONES = DATA.cloneDetails;
 const ABOUT = {
   "late-propagation":
     "A change reached some copies of a cloned fragment but not the others, and the copies left behind " +
@@ -229,9 +254,166 @@ const folder = DATA.results.replace(/\/+$/, "").split("/");
 const repo = folder[folder.length - 1] === "clone-results" ? folder[folder.length - 2] : folder[folder.length - 1];
 document.title = `Clone patterns in ${repo}`;
 document.getElementById("lede").textContent = `${repo}: ${plural(DATA.lineages, "clone lineage")} analysed.`;
+const duration = CLONES?.durationSeconds;
+if (Number.isFinite(duration)) {
+  const total = Math.round(duration);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const parts = [];
+  if (hours) parts.push(`${hours}h`);
+  if (minutes || hours) parts.push(`${minutes}m`);
+  parts.push(`${seconds}s`);
+  document.getElementById("duration").textContent = `Analysis duration: ${parts.join(" ")}`;
+} else {
+  document.getElementById("duration").textContent = "Analysis duration unavailable for this saved result.";
+}
 document.getElementById("path").textContent = DATA.results;
 
 const nav = document.getElementById("nav"), list = document.getElementById("patterns");
+function renderClonePair(pair, index, category) {
+  const card = html("article", "clone-pair");
+  card.append(html("h3", "", `Clone pair ${index + 1}`));
+  card.append(html("span", "clone-type", category));
+
+  const sources = html("div", "source-grid");
+  pair.copies.forEach(copyId => {
+    const copy = CLONES.copies[copyId];
+    const panel = html("section", "source-panel");
+    panel.append(html("h4", "", `${copy.file}:${copy.start}-${copy.end}`));
+    const pre = html("pre", "source-code");
+    const code = html("code");
+    code.textContent = CLONES.snippets[copy.snippet] ?? "Source snippet unavailable.";
+    pre.append(code);
+    panel.append(pre);
+    sources.append(panel);
+  });
+  card.append(sources);
+  return card;
+}
+
+function renderCloneDetails() {
+  const section = html("section", "pattern");
+  section.id = "clone-pairs";
+  const count = CLONES?.pairCount ?? 0;
+  const link = html("a", "", "Clone pairs");
+  link.href = "#clone-pairs";
+  link.append(html("b", "", String(count)));
+  nav.append(link);
+  section.append(html("h2", "", `Clone pairs: ${plural(count, "pair")}`));
+
+  if (!CLONES?.available) {
+    section.append(html("p", "about", "Type-specific results are not present in this output. Run a full analysis with the updated script to collect clone types and source snippets."));
+  } else {
+    section.append(html("p", "about", `${plural(count, "pair detection")} across ${plural(CLONES.analyzedCommits, "commit")}. Click a type tab to view its pairs; commits without pairs are omitted. NiCad configs overlap, so each pair appears once using precedence Type-1, Type-2, Type3-a, then Type3-b. Type 4 is not included.`));
+    const categories = [
+      { id: "type-1", label: "Type-1" },
+      { id: "type-2", label: "Type-2" },
+      { id: "type3-a", label: "Type3-a" },
+      { id: "type3-b", label: "Type3-b" },
+    ];
+    const categoryFor = pair => {
+      if (pair.category) return pair.category;
+      const detected = new Set(pair.types || []);
+      if (detected.has("Type 1")) return "Type-1";
+      if (detected.has("Type 2")) return "Type-2";
+      if (detected.has("Type 3-1")) return "Type3-a";
+      if (detected.has("Type 3-2")) return "Type3-b";
+      return null;
+    };
+    const tabs = html("div", "clone-tabs");
+    const tabList = html("div", "clone-tab-list");
+    tabList.setAttribute("role", "tablist");
+    tabList.setAttribute("aria-label", "Clone types");
+    const panels = html("div", "clone-tab-panels");
+    const buttons = [];
+    const panelNodes = [];
+    const hint = html("p", "tab-hint", count
+      ? "Select a type tab to display its clone pairs."
+      : "No clone pairs were found in the selected commits.");
+    const closeButton = html("button", "clone-tab clone-close-tab", "Close");
+    closeButton.type = "button";
+    closeButton.setAttribute("aria-label", "Close selected clone type");
+    closeButton.addEventListener("click", () => {
+      buttons.forEach((other, index) => {
+        other.setAttribute("aria-selected", "false");
+        other.tabIndex = index === 0 ? 0 : -1;
+      });
+      panelNodes.forEach(panel => { panel.hidden = true; });
+      hint.hidden = false;
+    });
+
+    categories.forEach((category, tabIndex) => {
+      const commits = CLONES.commits
+        .map(commit => ({
+          ...commit,
+          pairs: commit.pairs.filter(pair => categoryFor(pair) === category.label),
+        }))
+        .filter(commit => commit.pairs.length > 0);
+      const pairCount = commits.reduce((total, commit) => total + commit.pairs.length, 0);
+      const button = html("button", "clone-tab");
+      button.type = "button";
+      button.id = `clone-tab-${category.id}`;
+      button.setAttribute("role", "tab");
+      button.setAttribute("aria-selected", "false");
+      button.setAttribute("aria-controls", `clone-panel-${category.id}`);
+      button.tabIndex = tabIndex === 0 ? 0 : -1;
+      button.append(html("span", "", category.label));
+      button.append(html("span", "clone-tab-count", String(pairCount)));
+
+      const panel = html("div", "clone-tab-panel");
+      panel.id = `clone-panel-${category.id}`;
+      panel.setAttribute("role", "tabpanel");
+      panel.setAttribute("aria-labelledby", button.id);
+      panel.hidden = true;
+
+      button.addEventListener("click", () => {
+        buttons.forEach(other => {
+          other.setAttribute("aria-selected", "false");
+          other.tabIndex = -1;
+        });
+        panelNodes.forEach(other => { other.hidden = true; });
+        button.setAttribute("aria-selected", "true");
+        button.tabIndex = 0;
+        panel.hidden = false;
+        hint.hidden = true;
+
+        if (panel.dataset.rendered) return;
+        if (commits.length === 0) {
+          panel.append(html("p", "none", `No ${category.label} clone pairs were found.`));
+        } else {
+          commits.forEach(commit => {
+            const group = html("details", "clone-commit");
+            const summary = html("summary");
+            summary.append(html("span", "commit-heading", `Commit #${commit.nr} (${commit.sha})`));
+            summary.append(html("span", "clone-commit-count", plural(commit.pairs.length, "pair")));
+            group.append(summary);
+            group.addEventListener("toggle", () => {
+              if (!group.open || group.dataset.rendered) return;
+              commit.pairs.forEach((pair, index) => {
+                group.append(renderClonePair(pair, index, category.label));
+              });
+              group.dataset.rendered = "true";
+            });
+            panel.append(group);
+          });
+        }
+        panel.dataset.rendered = "true";
+      });
+
+      buttons.push(button);
+      panelNodes.push(panel);
+      tabList.append(button);
+      panels.append(panel);
+    });
+    tabs.append(tabList, closeButton);
+    section.append(hint, tabs, panels);
+  }
+  list.append(section);
+}
+
+renderCloneDetails();
+
 DATA.patterns.forEach(pt => {
   const link = html("a", "", pt.name);
   link.href = `#${pt.id}`;

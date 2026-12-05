@@ -12,8 +12,14 @@ for a in "$@"; do if [ "$a" = --patterns-only ]; then patterns_only=true; else a
 set -- "${args[@]}"
 $patterns_only || "$here/.venv/bin/python" "$here/clone_evo.py" "$@"
 
-# The results folder: --out DIR, or <repo-dir>/clone-results, or the folder given
-out=${1%/}/clone-results
+# The results folder: --out DIR, the given results folder, or results/<repo-name>
+repo_arg=${1%/}
+if [ -d "$repo_arg" ]; then
+    repo_name=$(basename "$(cd "$repo_arg" && pwd)")
+else
+    repo_name=$(basename "$repo_arg")
+fi
+out="$here/results/$repo_name"
 [ -f "$1/ccg_data.xml" ] && out=$1
 for i in "${!args[@]}"; do [ "${args[i]}" = --out ] && out=${args[i+1]}; done
 if [ ! -f "$out/ccg_data.xml" ]; then

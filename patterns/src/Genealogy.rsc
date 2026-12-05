@@ -237,7 +237,8 @@ value transitionsJson(Lineage l) = [transitionJson(t) | t <- transitions(l)];
 loc writeReport(loc results, int lineages, list[map[str, value]] patterns) {
     map[str, value] report = ("results"  : results.path,
                               "lineages" : lineages,    
-                              "patterns" : patterns     );
+                              "patterns" : patterns,
+                              "cloneDetails" : readCloneDetails(results));
     
     str json = replaceAll(asJSON(report), "\</", "\<\\/");
     loc page = results + "patterns.html";
@@ -245,4 +246,19 @@ loc writeReport(loc results, int lineages, list[map[str, value]] patterns) {
     writeFile(page, replaceFirst(readFile(|cwd:///report.html|), "__DATA__", json));
     
     return page;
+}
+
+value readCloneDetails(loc results) {
+    loc details = results + "clone_pairs.json";
+    if (exists(details))
+        return readJSON(#value, details);
+    return (
+        "available"       : false,
+        "analyzedCommits" : 0,
+        "pairCount"       : 0,
+        "detectors"       : [],
+        "commits"          : [],
+        "copies"           : (),
+        "snippets"         : ()
+    );
 }
