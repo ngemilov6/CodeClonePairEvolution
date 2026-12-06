@@ -3,3 +3,4 @@ __pycache__/
 vendor/
 clone-results/
 rascal-shell-stable.jar
+experiments/data/

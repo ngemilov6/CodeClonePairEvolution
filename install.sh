@@ -13,6 +13,7 @@ if [ ! -d vendor/OmniCCG-main ]; then
 fi
 python3 -m venv .venv
 .venv/bin/pip install --quiet --disable-pip-version-check -e vendor/OmniCCG-main/OmniCCG-CLI
+.venv/bin/pip install --quiet --disable-pip-version-check matplotlib  # for experiments/rq1.py
 
 # Rascal, for the pattern detection in patterns/
 [ -f rascal-shell-stable.jar ] ||

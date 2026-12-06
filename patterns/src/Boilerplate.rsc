@@ -6,13 +6,13 @@ module Boilerplate
 import List;
 import Genealogy;
 import Pairs;
+import Code;
 
-// In the same directory and a clone pair in every version; changed together at
-// least once and never one alone; not identical in the last version.
-bool isBoilerplate(PairHistory h)
-    = all(pv <- h.versions, pv.clone, directory(pv.a.file) == directory(pv.b.file))
-    && togetherSteps(h) != []
-    && [s | s <- steps(h), changedA(h, s) != changedB(h, s)] == []
-    && lastVersion(h).a.hash != lastVersion(h).b.hash;
+// Joint changes that show the copies are kept in step: both got the same edit,
+// in a commit that isn't large (large: commit hashes, see Commits.rsc).
+@memo
+list[int] evidenceSteps(PairHistory h, set[str] large)
+    = [s | s <- togetherSteps(h), h.versions[s + 1].version.commit notin large,
+           sameEdit(h.versions[s].tokensA, h.versions[s + 1].tokensA, h.versions[s].tokensB, h.versions[s + 1].tokensB)];
 
-int changedTogether(PairHistory h) = size(togetherSteps(h));
+// When a pair is boiler-plating: see Periods.rsc.

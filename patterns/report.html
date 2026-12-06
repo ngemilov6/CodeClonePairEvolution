@@ -14,6 +14,7 @@
   --sync: #0f8a6e; --sync-tint: rgba(15, 138, 110, .13);
   --del: #b3261e; --del-tint: rgba(179, 38, 30, .10); --only: #2c5fc9; --only-tint: rgba(44, 95, 201, .11);
   --sans: "IBM Plex Sans", system-ui, sans-serif; --mono: "IBM Plex Mono", ui-monospace, monospace;
+  --p-late: #f47230; --p-diverge: #257de0; --p-boiler: #00b894;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -21,6 +22,7 @@
     --track: #6f7d8c; --diverge: #e9a23b; --diverge-tint: rgba(233, 162, 59, .12);
     --sync: #3cc29e; --sync-tint: rgba(60, 194, 158, .14);
     --del: #ff8a80; --del-tint: rgba(255, 138, 128, .13); --only: #8ab0ff; --only-tint: rgba(138, 176, 255, .15);
+    --p-late: #e76624; --p-diverge: #338ced; --p-boiler: #00a888;
   }
 }
 * { box-sizing: border-box; }
@@ -95,6 +97,39 @@ pre.code code { font: inherit; display: block; inline-size: max-content; min-inl
 @media (hover: hover) { .bar button:hover { border-color: var(--ink); } }
 @media (forced-colors: active) { .bar button[aria-pressed="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; } }
 
+/* Pattern histories */
+.bar button.pl, .bar button.pd, .bar button.pb { border-block-end-width: 4px; }
+.bar button.pl { border-block-end-color: var(--p-late); } .bar button.pd { border-block-end-color: var(--p-diverge); }
+.bar button.pb { border-block-end-color: var(--p-boiler); }
+.tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 20px; margin: 0 0 24px;
+  align-items: start; }
+table { border-collapse: collapse; inline-size: 100%; background: var(--surface); border: 1px solid var(--rule); }
+caption { text-align: start; font-weight: 600; padding: 0 0 8px; }
+th, td { padding: 6px 10px; text-align: start; border-block-end: 1px solid var(--rule); font-size: 14px; vertical-align: top; }
+th { color: var(--muted); font-weight: 500; }
+.n { text-align: end; font-variant-numeric: tabular-nums; }
+.pick { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: start;
+  text-decoration: underline; text-decoration-color: var(--track); text-underline-offset: 3px; }
+.pick:focus-visible, .strip:focus-visible { outline: 2px solid var(--sync); outline-offset: 2px; }
+.pick[aria-pressed="true"] { font-weight: 600; text-decoration-color: var(--ink); }
+.swatch { display: inline-block; inline-size: 10px; block-size: 10px; border-radius: 2px; margin-inline-end: 6px; }
+.filters { margin: 0 0 8px; }
+.showing { color: var(--muted); margin: 0 0 12px; }
+.axis, .strip { display: grid; grid-template-columns: minmax(140px, 260px) 1fr; column-gap: 16px; }
+.axis { font: 12px var(--mono); color: var(--muted); padding-inline: 4px; }
+.ticks { position: relative; block-size: 18px; }
+.ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.strips { list-style: none; margin: 0; padding: 0; border-block-start: 1px solid var(--rule); }
+.strips > li { border-block-end: 1px solid var(--rule);
+  content-visibility: auto; contain-intrinsic-size: auto none auto 56px; }
+.strip { inline-size: 100%; background: none; border: 0; color: inherit; font: inherit; text-align: start;
+  padding: 8px 4px; cursor: pointer; row-gap: 2px; }
+.strip:hover { background: var(--surface); }
+.strip .who { font: 13px/18px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strip svg { inline-size: 100%; block-size: 18px; display: block; overflow: visible; }
+.strip .seq { grid-column: 2; font-size: 13px; color: var(--muted); }
+.strips article { margin: 4px 0 16px; }
+
 details { margin-top: 8px; }
 summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
 @media (max-width: 640px) {
@@ -128,15 +163,16 @@ const CODE = JSON.parse(document.getElementById("code").textContent);
 const DATA = JSON.parse(document.getElementById("data").textContent);
 const ABOUT = {
   "late-propagation":
-    "One copy of a clone pair changed without the other, and the copy left behind was changed later to " +
-    "catch up. Until then the copies behaved differently, which is how clones cause bugs.",
+    "One copy of a clone pair changed without the other, and later the other copy got the same edit " +
+    "(judged from the code, not just from the timing). Until then the copies behaved differently, which is how clones cause bugs.",
   "boilerplate":
-    "Clone pairs in the same file or directory that differ a little, for example only in a type, and that are " +
-    "always changed together, never one alone. Kapser and Godfrey call this boiler-plating due to language " +
-    "in-expressiveness: code the language can't express once, kept in step by hand.",
+    "Clone pairs in the same file or directory that differ a little, for example only in a type, and that for a " +
+    "while got the same edits at the same time, never one copy alone. Commits that change many files at once don't " +
+    "count. Kapser and Godfrey call this boiler-plating due to language in-expressiveness: code the language can't " +
+    "express once, kept in step by hand.",
   "divergence":
-    "Clone pairs that stay clones but evolve separately: at least twice, one copy changed without the other, " +
-    "and the other never caught up. This can be intended.",
+    "Clone pairs that stayed clones while they evolved separately: at least twice, one copy changed without the " +
+    "other, and the other never got those edits. This can be intended.",
 };
 const SHOWN = 10;  // findings shown before "Show more"
 const COL = 72, ROW = 44, HEAD = 52, PAD = 36;
@@ -154,6 +190,18 @@ const html = (tag, cls, text) => {
   return n;
 };
 const plural = (n, word, words = word + "s") => `${n} ${n === 1 ? word : words}`;
+const cap = s => s[0].toUpperCase() + s.slice(1);
+// The patterns of the histories; colours checked for colour blindness (dataviz validator), and always named too.
+const PATTERN = {
+  late_propagation: { name: "late propagation", tag: "late", css: "p-late", cls: "pl", change: "propagated change", changes: "propagated changes" },
+  divergence: { name: "divergence", tag: "diverge", css: "p-diverge", cls: "pd", change: "independent change", changes: "independent changes" },
+  boilerplate: { name: "boiler-plating", tag: "boiler", css: "p-boiler", cls: "pb", change: "same edit", changes: "same edits" },
+};
+const ENDING = {
+  alive: "still followed at the last analysed commit", class_ended: "the clone class ended",
+  copy_left: "one copy left the clone class, or could not be followed", unseen: "NiCad no longer reported both copies",
+};
+const nameOf = x => PATTERN[x] ? PATTERN[x].name : ENDING[x] ? `end: ${x.replace("_", " ")}` : x;
 const copies = n => plural(n, "copy", "copies");
 
 // The two copies of a pair, always in the same order.
@@ -362,7 +410,7 @@ function viewer(V, versions, changed, role, similarity, onPick) {
 }
 
 // One finding: a heading, a sentence, and the copies as tracks over the lineage's versions.
-function render(f, kind) {
+function render(f, kind, start) {
   // OmniCCG can record several versions for one commit: show one column per commit, its last version.
   const groups = [];
   f.versions.forEach((v, i) => {
@@ -375,35 +423,41 @@ function render(f, kind) {
   const rows = [];
   versions.forEach(v => v.forEach((_, k) => { if (!rows.includes(k)) rows.push(k); }));
   const at = (r, c) => versions[c] && versions[c].get(r);
-  const changed = (r, c) => c > 0 && at(r, c) && at(r, c - 1) && at(r, c).hash !== at(r, c - 1).hash;
-  const late = kind === "late-propagation", apart = kind === "divergence";
+  // Changed by content (a change of layout only doesn't count); older reports only have the hash.
+  const changed = (r, c) => c > 0 && at(r, c) && at(r, c - 1) && (at(r, c).changed ?? at(r, c).hash !== at(r, c - 1).hash);
+  const late = kind === "late-propagation", apart = kind === "divergence", hist = kind === "history";
+  // History: the pair's periods, as columns.
+  const spans = hist ? f.periods.map(q => ({ pattern: q[0], from: column(q[5]), to: column(q[6]), changes: q[3], open: q[4] })) : [];
   const separate = apart ? V.map((v, c) => f.separate.includes(v.nr) ? c : -1).filter(c => c >= 0) : [];
   const d = column(f.diverged), p = column(f.propagated);
   const lagging = late ? rows.filter(r => at(r, d) && at(r, d - 1) && !changed(r, d)) : [];
-  // Columns where every copy changed: no hash of the commit before is still there (OmniCCG's rule).
-  const hashes = c => new Set(V[c].copies.map(x => x.hash));
-  const together = V.map((_, c) => c > 0 && [...hashes(c)].every(h => !hashes(c - 1).has(h)) ? c : -1).filter(c => c >= 0);
+  const together = f.together ? V.map((v, c) => f.together.includes(v.nr) ? c : -1).filter(c => c >= 0) : [];
   const focus = late ? p : V.length - 1;  // the version whose line numbers the labels show
 
   const card = html("article");
   card.append(html("h3", "", [...new Set(V[0].copies.map(c => base(c.file)))].join(", ")));
   const story = html("p", "story");
-  if (late) {
+  if (hist) {
+    const parts = spans.map((s, i) => `${i ? "then " : ""}<span class="swatch" style="background: var(--${PATTERN[s.pattern].css})"></span><b>${PATTERN[s.pattern].name}</b> ` +
+      (s.from === s.to ? `at #${V[s.from].nr}` : `from #${V[s.from].nr} to #${V[s.to].nr}`) +
+      ` (${plural(s.changes, PATTERN[s.pattern].change, PATTERN[s.pattern].changes)})${s.open ? ", still going" : ""}`);
+    story.innerHTML = parts.join(", ") + `. The history ends at #${V[V.length - 1].nr}: ${ENDING[f.ending] || f.ending}.`;
+  } else if (late) {
     const leading = rows.filter(r => changed(r, d)).length;
     story.innerHTML =
       `At <b class="d">commit #${V[d].nr}</b> (${V[d].commit}), ${copies(leading)} changed ` +
       `and ${lagging.length} stayed behind. ${plural(V[p].nr - V[d].nr, "commit")} later, at ` +
-      `<b class="s">commit #${V[p].nr}</b> (${V[p].commit}), the ${lagging.length === 1 ? "copy" : "copies"} left behind changed too.`;
+      `<b class="s">commit #${V[p].nr}</b> (${V[p].commit}), the ${lagging.length === 1 ? "copy" : "copies"} left behind got the same edit.`;
   } else if (apart) {
     story.innerHTML =
       `One copy changed without the other <b class="d">${plural(separate.length, "time")}</b> ` +
-      `(at ${separate.map(c => "#" + V[c].nr).join(", ")}), and they never caught up.`;
+      `(at ${separate.map(c => "#" + V[c].nr).join(", ")}), and the other copy never got those edits.`;
   } else {
     const commits = together.map(c => V[c].nr);
     const dir = V[focus].copies[0].file.split("/").slice(0, -1).join("/") || ".";
     story.innerHTML =
-      `${copies(V[focus].copies.length)} in <b>${dir}</b>, changed together ` +
-      `<b class="s">${plural(commits.length, "time")}</b> (at ${commits.map(n => "#" + n).join(", ")}) and never one alone.`;
+      `${copies(V[focus].copies.length)} in <b>${dir}</b> got the same edit ` +
+      `<b class="s">${plural(commits.length, "time")}</b> (at ${commits.map(n => "#" + n).join(", ")}), and never one alone.`;
   }
   const similarity = f.similarity && groups.map(g => f.similarity[g.idx[g.idx.length - 1]]);
   if (f.similarity) {
@@ -426,7 +480,9 @@ function render(f, kind) {
   tracks.append(labels);
 
   const width = PAD * 2 + (V.length - 1) * COL, height = HEAD + rows.length * ROW;
-  const svg = el("svg", { width, height, role: "img", "aria-label": late
+  const svg = el("svg", { width, height, role: "img", "aria-label": hist
+    ? `${rows.length} copies over ${V.length} versions; ` + spans.map(s => `${PATTERN[s.pattern].name} from commit ${V[s.from].nr} to ${V[s.to].nr}`).join(", then ")
+    : late
     ? `${rows.length} copies over ${V.length} versions; diverged at commit ${V[d].nr}, caught up at commit ${V[p].nr}`
     : apart ? `${rows.length} copies over ${V.length} versions; changed separately ${separate.length} times`
     : `${rows.length} copies over ${V.length} versions; all changed together ${together.length} times` });
@@ -436,8 +492,12 @@ function render(f, kind) {
   const tag = (c, text, color) => svg.append(el("text",
     { x: x(c), y: 12, "text-anchor": "middle", class: "tag", style: `fill: ${color}` }, text));
 
-  if (late) {
-    band(d, p, "var(--diverge-tint)"); band(p, p, "var(--sync-tint)");
+  if (hist) {
+    spans.forEach(s => {
+      band(s.from, s.to, `color-mix(in srgb, var(--${PATTERN[s.pattern].css}) 18%, transparent)`);
+      tag(s.from, PATTERN[s.pattern].tag, `var(--${PATTERN[s.pattern].css})`);
+    });
+  } else if (late) {
     tag(d, "diverged", "var(--diverge)"); tag(p, "caught up", "var(--sync)");
   } else if (apart) {
     separate.forEach(c => { band(c, c, "var(--diverge-tint)"); tag(c, "separate", "var(--diverge)"); });
@@ -471,10 +531,13 @@ function render(f, kind) {
     });
   });
 
-  const role = c => late && c === d ? ["d", "The copies diverge here."]
+  const inSpan = c => spans.find(s => s.from <= c && c <= s.to);
+  const role = c => hist ? (s => !s ? null : [PATTERN[s.pattern].cls,
+      `${cap(PATTERN[s.pattern].name)} ${s.from === s.to ? "at this commit" : c === s.from ? "starts here" : c === s.to ? "ends here" : "continues"}.`])(inSpan(c))
+    : late && c === d ? ["d", "The copies diverge here."]
     : late && c === p ? ["s", `${base(at(lagging[0], c).file)} catches up here.`]
     : separate.includes(c) ? ["d", `Separate change ${separate.indexOf(c) + 1} of ${separate.length}.`]
-    : !late && !apart && together.includes(c) ? ["s", "The copies change together here."] : null;
+    : !late && !apart && together.includes(c) ? ["s", "Both copies get the same edit here."] : null;
   const picked = el("rect", { y: 1, width: COL - 4, height: height - 2, rx: 6, fill: "none", stroke: "var(--ink)", "stroke-width": 1.5 });
   svg.append(picked);
   const view = viewer(V, versions, changed, role, similarity, c => picked.setAttribute("x", x(c) - COL / 2 + 2));
@@ -482,7 +545,8 @@ function render(f, kind) {
     const c = Math.round((e.clientX - svg.getBoundingClientRect().left - PAD) / COL);
     if (c >= 0 && c < V.length) view.select(c);
   });
-  view.select(late ? d : apart ? separate[0] : together[0] ?? V.length - 1);
+  view.select(hist ? spans[start || 0].from : late ? d : apart ? separate[0] : together[0] ?? V.length - 1);
+  card.selectPeriod = i => view.select(spans[i].from);
 
   const chart = html("div", "chart");
   chart.append(svg);
@@ -498,6 +562,166 @@ document.getElementById("lede").textContent = `${repo}: ${plural(DATA.pairs, "cl
 document.getElementById("path").textContent = DATA.results;
 
 const nav = document.getElementById("nav"), list = document.getElementById("patterns");
+
+// When which pattern held in each pair's history, and how one gave way to another.
+function histories(H) {
+  const sec = html("section", "pattern");
+  sec.id = "histories";
+  sec.append(html("h2", "", `Pattern histories: ${H.pairs.length === 0 ? "none found" : plural(H.pairs.length, "pair") + " with a pattern"}`));
+  sec.append(html("p", "about",
+    "Each line is one clone pair over the analysed commits: when it showed which pattern, and how its history ended. " +
+    "A pattern holds from the first to the last change that makes it, and one pair can show several, one after the other. " +
+    "Faint lines are large commits, which change many files at once. Choose a line to see the pair's code."));
+  if (H.pairs.length === 0) { sec.append(html("p", "none", "No pair shows a pattern in these commits.")); return sec; }
+  if (!H.withCode) sec.append(html("p", "about", "The code of these pairs is left out: the page would be too large."));
+
+  const span = Math.max(1, H.last - H.first), x = nr => (nr - H.first) / span;
+  const patternsOf = p => [...new Set(p.periods.map(q => q[0]))];
+  const steps = p => p.periods.map(q => q[0]).concat([p.ending]);
+  const filters = {
+    all: { text: "All", test: () => true },
+    late_propagation: { text: "Late propagation", test: p => patternsOf(p).includes("late_propagation") },
+    divergence: { text: "Divergence", test: p => patternsOf(p).includes("divergence") },
+    boilerplate: { text: "Boiler-plating", test: p => patternsOf(p).includes("boilerplate") },
+    several: { text: "More than one pattern", test: p => patternsOf(p).length > 1 },
+  };
+  let active = filters.all, picks = [];
+
+  // How patterns change, and the most common sequences: a row filters the list.
+  const tables = html("div", "tables");
+  const table = (title, heads, rows) => {
+    const tb = html("table"), cap = html("caption", "", title), head = html("tr");
+    heads.forEach(([h, cls]) => head.append(html("th", cls, h)));
+    tb.append(cap, head);
+    rows.forEach(cells => {
+      const tr = html("tr");
+      cells.forEach(([content, cls]) => { const td = html("td", cls); td.append(content); tr.append(td); });
+      tb.append(tr);
+    });
+    return tb;
+  };
+  const pick = (text, test, label, pattern) => {
+    const b = html("button", "pick");
+    if (PATTERN[pattern]) { const w = html("span", "swatch"); w.style.background = `var(--${PATTERN[pattern].css})`; b.append(w); }
+    b.append(text);
+    b.type = "button";
+    b.setAttribute("aria-pressed", "false");
+    b.setAttribute("aria-label", label);
+    b.addEventListener("click", () => apply({ text: label, test }, b));
+    picks.push(b);
+    return b;
+  };
+  const named = (x, text = nameOf(x)) => {
+    const s = html("span");
+    if (PATTERN[x]) { const w = html("span", "swatch"); w.style.background = `var(--${PATTERN[x].css})`; s.append(w); }
+    s.append(text);
+    return s;
+  };
+  tables.append(table("How patterns change", [["From"], ["To"], ["Pairs", "n"], ["Commits", "n"]],
+    H.changes.map(([from, to, pairs, commits]) => {
+      const follows = p => steps(p).some((s, i) => i > 0 && steps(p)[i - 1] === from && s === to);
+      return [[pick(nameOf(from), follows, `${nameOf(from)}, then ${nameOf(to)}`, from), ""], [named(to), ""], [String(pairs), "n"], [String(commits), "n"]];
+    })));
+  tables.lastChild.title = "Commits: distinct commits in a clone lineage; one commit can move many pairs of a class at once.";
+  tables.append(table("Most common sequences", [["Patterns in order"], ["Pairs", "n"]],
+    H.sequences.slice(0, 15).map(([sequence, pairs]) => {
+      const words = sequence.split(">").map(nameOf).join(" → ");
+      return [[pick(words, p => p.periods.map(q => q[0]).join(">") === sequence, words), ""], [String(pairs), "n"]];
+    })));
+  sec.append(tables);
+
+  const bar = html("div", "bar filters");
+  bar.setAttribute("role", "toolbar");
+  bar.setAttribute("aria-label", "Show pairs");
+  bar.setAttribute("focusgroup", "toolbar wrap");
+  const group = html("div");
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "Show");
+  group.append(html("span", "name", "Show"));
+  const filterButtons = Object.entries(filters).map(([key, f]) => {
+    const b = html("button", PATTERN[key] ? PATTERN[key].cls : "", `${f.text} (${H.pairs.filter(f.test).length})`);
+    b.type = "button";
+    b.addEventListener("click", () => apply(f, b));
+    group.append(b);
+    return b;
+  });
+  bar.append(group);
+  rove(bar);
+  const showing = html("p", "showing");
+  showing.setAttribute("role", "status");
+  sec.append(bar, showing);
+
+  // The time axis: the first analysed commit of each year.
+  const axis = html("div", "axis"), ticks = html("div", "ticks");
+  axis.setAttribute("aria-hidden", "true");
+  let lastAt = -1;
+  H.years.forEach(([nr, year]) => {
+    if (x(nr) - lastAt < 0.06) return;
+    lastAt = x(nr);
+    const s = html("span", "", year);
+    s.style.left = `${x(nr) * 100}%`;
+    ticks.append(s);
+  });
+  axis.append(html("span", "", "commits →"), ticks);
+  sec.append(axis);
+
+  // One line per pair, most patterns first.
+  const order = H.pairs.slice().sort((a, b) => patternsOf(b).length - patternsOf(a).length || a.periods[0][1] - b.periods[0][1]);
+  const list = html("ol", "strips");
+  const rows = order.map(p => {
+    const li = html("li"), button = html("button", "strip");
+    button.type = "button";
+    button.setAttribute("aria-expanded", "false");
+    const [fa, fb] = p.files;
+    const who = html("span", "who", base(fa) === base(fb) ? base(fa) : `${base(fa)} · ${base(fb)}`);
+    who.title = `${fa}\n${fb}`;
+    const svg = el("svg", { viewBox: "0 0 1000 18", preserveAspectRatio: "none", "aria-hidden": "true" });
+    H.large.forEach(nr => svg.append(el("rect", { x: x(nr) * 1000, y: 0, width: 1.5, height: 18, fill: "var(--rule)" })));
+    svg.append(el("line", { x1: x(p.first) * 1000, x2: p.ending === "alive" ? 1000 : x(p.last) * 1000, y1: 9, y2: 9,
+      stroke: "var(--track)", "stroke-width": 1.5, "vector-effect": "non-scaling-stroke" }));
+    if (p.ending !== "alive")
+      svg.append(el("rect", { x: x(p.last) * 1000 - 1.5, y: 3, width: 3, height: 12, fill: "var(--muted)" }));
+    p.periods.forEach(([pattern, from, to, n]) => {
+      const r = el("rect", { x: x(from) * 1000 - 3, y: 2, width: Math.max(6, (x(to) - x(from)) * 1000 + 6), height: 14, rx: 2,
+        fill: `var(--${PATTERN[pattern].css})`, stroke: "var(--surface)", "stroke-width": 2, "vector-effect": "non-scaling-stroke" });
+      svg.append(r);
+    });
+    const seq = html("span", "seq");
+    seq.textContent = p.periods.map(([pattern, from, to]) => `${PATTERN[pattern].name} ${from === to ? "#" + from : `#${from}–#${to}`}`).join(" → ")
+      + ` → ${ENDING[p.ending] || p.ending} (#${p.last})`;
+    button.append(who, svg, seq);
+    li.append(button);
+    let card = null;
+    button.addEventListener("click", e => {
+      // A click on a period opens the code at its first commit; the keyboard opens the first period.
+      let at = null;
+      const box = svg.getBoundingClientRect();
+      if (e.detail > 0 && e.clientX >= box.left && e.clientX <= box.right) {
+        const nr = H.first + (e.clientX - box.left) / box.width * span, slack = span * 0.01;
+        const i = p.periods.findIndex(([, from, to]) => from - slack <= nr && nr <= to + slack);
+        if (i >= 0) at = i;
+      }
+      if (card && !card.hidden && at === null) { card.hidden = true; button.setAttribute("aria-expanded", "false"); return; }
+      if (!card) { card = render(p, "history", at || 0); li.append(card); }
+      else if (at !== null) card.selectPeriod(at);
+      card.hidden = false;
+      button.setAttribute("aria-expanded", "true");
+    });
+    list.append(li);
+    return [p, li];
+  });
+  sec.append(list);
+
+  function apply(f, pressed) {
+    active = f;
+    filterButtons.concat(picks).forEach(b => b.setAttribute("aria-pressed", String(b === pressed)));
+    let shown = 0;
+    rows.forEach(([p, li]) => { li.hidden = !f.test(p); shown += !li.hidden; });
+    showing.textContent = `Showing ${plural(shown, "pair")} of ${H.pairs.length}` + (f === filters.all ? "." : `: ${f.text.toLowerCase()}.`);
+  }
+  apply(filters.all, filterButtons[0]);
+  return sec;
+}
 DATA.patterns.forEach(pt => {
   const link = html("a", "", pt.name);
   link.href = `#${pt.id}`;
@@ -522,6 +746,13 @@ DATA.patterns.forEach(pt => {
   }
   list.append(sec);
 });
+if (DATA.histories) {
+  const link = html("a", "", "Pattern histories");
+  link.href = "#histories";
+  link.append(html("b", "", String(DATA.histories.pairs.length)));
+  nav.append(link);
+  list.append(histories(DATA.histories));
+}
 </script>
 </body>
 </html>

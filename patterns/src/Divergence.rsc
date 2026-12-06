@@ -11,14 +11,14 @@ import LatePropagation;
 // One separate change can be a forgotten update; several suggest separate evolution.
 public int MIN_SEPARATE_CHANGES = 2;
 
-// The commit numbers of the separate changes.
-list[int] separateChanges(PairHistory h) = [h.versions[s + 1].version.nr | s <- separateSteps(h)];
+// Separate changes that are neither propagated later nor a propagation themselves.
+list[int] independentSteps(PairHistory h) {
+    p = propagations(h);
+    involved = {s | <s, _> <- p} + {t | <_, t> <- p};
+    return [s | s <- separateSteps(h), s notin involved];
+}
 
-// At least `minimum` separate changes, never caught up, and in the lineage's
-// last version still a clone pair whose copies differ.
-bool isDivergence(PairHistory h, int minimum)
-    = size(separateSteps(h)) >= minimum
-    && latePropagation(h) == []
-    && reachesEnd(h)
-    && lastVersion(h).clone
-    && lastVersion(h).a.hash != lastVersion(h).b.hash;
+// The commit numbers of the independent changes.
+list[int] separateChanges(PairHistory h) = [h.versions[s + 1].version.nr | s <- independentSteps(h)];
+
+// When a pair diverges: see Periods.rsc.

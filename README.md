@@ -44,7 +44,7 @@ cd ~/code/dnsjava
 
 ### Which commits
 
-By default, every commit is analysed. That takes about 2–3 seconds per commit, so for a first try, limit the commits:
+By default, every commit is analysed. The first one takes longest; after that, only files that changed are processed (about 0.2 seconds per commit on dnsjava's 220 files). To limit the commits:
 
 | Option | Analyses |
 |---|---|
@@ -52,8 +52,16 @@ By default, every commit is analysed. That takes about 2–3 seconds per commit,
 | `--last N` | the newest N commits |
 | `--fixed-leaps N` | every Nth commit |
 | `--from-commit SHA` | the commits after SHA |
+| `--main-line` | the checked-out branch's first-parent commits that change Java code |
+| `--main-line --until DATE` | those before DATE (`YYYY-MM-DD`) |
 
-`--fixed-leaps` and `--from-commit` choose the commits first, then `--first` or `--last` keeps part of that choice. For example, `--fixed-leaps 10 --last 50` gives the newest 50 of every 10th commit.
+Use `--main-line` for studies: otherwise OmniCCG lists the commits of all branches by date, so switching between parallel branches looks like code changing.
+
+`--fixed-leaps`, `--from-commit` and `--main-line` choose the commits first, then `--first` or `--last` keeps part of that choice. For example, `--fixed-leaps 10 --last 50` gives the newest 50 of every 10th commit.
+
+### Identifier renaming
+
+NiCad compares code after replacing every identifier by the same name (`--rename blind`, the default), so that Type-2 clones are found. `--rename none` compares identifiers as written. Either way, functions of at least 6 lines that differ in at most 30% of their lines are clones, and whether a copy *changed* is decided on its original code.
 
 ### Where the results go
 
@@ -64,8 +72,12 @@ They go to `<repo-dir>/clone-results/`, or to `--out DIR`:
 | `ccg_data.xml` | OmniCCG's clone genealogy, which the patterns are detected from |
 | `ccg_metrics.xml` | OmniCCG's metrics, such as clone density and how many lineages are still alive |
 | `pairs/<commit>.tsv` | NiCad's clone pairs at each analysed commit: both copies' file, start and end line and code hash, and their similarity in percent |
-| `code.tsv` | the code of the copies, once per file and code hash, for the report |
+| `code.tsv` | each copy once per file and code hash: its Java tokens (without comments and whitespace) and its code |
+| `commits.tsv` | the analysed commits: number (as in `ccg_data.xml`), commit, date, how many Java files it had and changed since the previous analysed commit (0 for the first) |
+| `skipped.txt` | the commits NiCad failed on, if any; they don't count for any pair |
 | `patterns.html` | the report |
+| `pairs.csv` | one row per clone pair: its changes, patterns, the sequence of its patterns, how its history ends, and its outcome |
+| `periods.csv` | one row per period in which a pair showed a pattern: which, from which commit to which (number, hash, date), and how many changes make it |
 
 Git will list `clone-results/` in the analysed repository as untracked. Add it to that repository's `.gitignore` if you don't want to see it.
 
@@ -79,53 +91,78 @@ OmniCCG is the slow part, and its result is saved. To detect the patterns again 
 ./run.sh <repo-dir> --out DIR --patterns-only        # if the full run used --out
 ```
 
-This takes a few seconds. A full run deletes the previous `ccg_data.xml`, `pairs/` and `code.tsv` first, so `--patterns-only` never works on a result from an earlier run. Results from before `pairs/` was saved can't be used: run OmniCCG again.
+This takes a minute or so. A full run deletes the previous `ccg_data.xml`, `pairs/`, `code.tsv` and `commits.tsv` first, so `--patterns-only` never works on a result from an earlier run. Results from before tokens and `commits.tsv` were saved can't be used: run OmniCCG again.
 
 ## The patterns
 
-OmniCCG groups cloned code into **clone classes**: sets of copies NiCad finds similar. It follows each class across commits as a **lineage**. Each of its copies has a hash of its code, so a copy whose hash changes has changed.
+OmniCCG groups cloned code into **clone classes**: sets of copies NiCad finds similar. It follows each class across commits as a **lineage**.
 
 To see which copies changed between two versions, the copies are first matched:
 1. Copies in the same file with the same code.
 2. Copies with the same code whose file was renamed: the old path is gone, the new one is new, and only one copy fits.
 3. The copies left in a file, in line order, if the file has as many left as before.
 
-If a file has a different number of copies left on both sides, they can't be told apart, and the copies after that step are followed as new ones.
+If a file has a different number of copies left on both sides, they can't be told apart: that file's remaining copies are followed as new ones. The other files' copies keep being followed.
+
+When OmniCCG ends a lineage, for example because the files moved, a pair whose two copies have exactly the same code at the next analysed commit in another lineage is followed on there, if there is only one such pair (or only one with the same file names).
+
+### What changed
+
+A copy changed if its **tokens** changed: a change of layout or comments only doesn't count.
+
+What changed is compared between the two copies, for late propagation and boiler-plating. An **edit** is the token pairs a copy gained and those it lost, each counted as often as it occurs. The names an edit adds stay as they are, because they are what the edit is about. Of the other names, those that only one of the copies has, and both methods' own names, are replaced by `$`, so that copies with different names (Type-2 clones) can still be compared.
+
+One edit is **carried** by another if the other gained at least half of the token pairs the first gained, and lost at least half of those it lost (`SAME_EDIT` in `Code.rsc`). This was calibrated on dnsjava by reading every separate change whose other copy changed later: `experiments/calibration/dnsjava-propagation.csv`. There, real propagations score 0.5–1.0, and edits that weren't propagations 0.07 or less.
+
+**Large commits** are the 1% of analysed commits that change the most Java files, and at least 10 (after Hindle, German and Holt, MSR 2008); none in histories of under 100 commits. A reformat, a package move or a rename of the whole project changes many pairs at once, which says little about how the clones are kept.
 
 ### Why pairs
 
 NiCad first finds **clone pairs**, then joins overlapping pairs into classes. If A–B and B–C are clone pairs, A, B and C form one class, even when A and C differ by more than NiCad's threshold. So the patterns are detected per pair: two copies of a lineage, over the commits where both can be followed. OmniCCG keeps only the classes, so `clone_evo.py` saves NiCad's pairs of every commit in `pairs/`. A pair is analysed if NiCad reported it at least once, and at each commit it is known whether NiCad reported it then.
 
-Between two commits, a pair changed **together** (both copies), **separately** (one copy: an inconsistent change, counted only while the two are a clone pair), or not at all.
+Between two commits, a pair changed **together** (both copies), **separately** (one copy: an inconsistent change, counted only while the two were a clone pair before it), or not at all.
 
 ### Late propagation
 
 One copy of a pair changes without the other, and the copy left behind is changed later. Until then the copies behave differently, which is how clones lead to bugs (Aversano et al., CSMR 2007; Thummalapenta et al., EMSE 2010; Barbour et al., ICSM 2011).
 
-It's detected when, after a separate change, the first change to the copy left behind leaves the other copy with the code it got, and the two are a clone pair again then. They may stop being a clone pair in between. Each case also records whether the copies ended up identical (`converged`), whether they stayed a clone pair throughout (`stayedClone`), and the file left behind.
+It's detected when a later change of the copy left behind carries the edit of the separate change (see [What changed](#what-changed)), alone or in a commit that changes both, and the first copy still has that edit then (it wasn't undone in between). The first such change is the **propagation**; it isn't a new change to be propagated itself. Each case also records whether the copies ended up identical (`converged`), whether they were a clone pair throughout (`stayedClone`), and the file left behind.
 
 ### Boiler-plating
 
 Candidates for copies the language can't express once, kept in step by hand: Kapser and Godfrey's "boiler-plating due to language in-expressiveness" (WCRE 2006). Such copies are "closely located … in the same file or in the same subsystem", differ a little (for example only in a data type), and "will be expected to evolve very closely".
 
-It's detected when, at every commit, the two copies are a clone pair in the same directory; they changed together at least once and never separately; and they aren't identical at the latest commit.
+A **boiler-plating period** runs from the first to the last of a run of joint changes in which both copies got the same edit, in commits that aren't large. Within the run, one copy never changed alone, and the two were a clone pair in the same directory at every commit, from the one before its first change on. They aren't identical at its end.
 
 ### Divergence
 
 A pair that stays a clone pair but evolves separately. This adapts independent evolution (Aversano et al., CSMR 2007; Bettenburg et al., WCRE 2009), which doesn't require the copies to stay clones. Other papers use "divergence" for copies that stop being clones (Kim et al., 2005; Barbour et al., 2013); those pairs are counted separately, as "stopped being clones".
 
-It's detected when all of these hold:
-- At least two separate changes: `MIN_SEPARATE_CHANGES` in `Divergence.rsc`. The number is our choice: a single one may be a forgotten update. The count for at least one is printed too.
-- No late propagation.
-- Both copies are still followed at the latest commit, are a clone pair there, and aren't identical.
+A **divergence period** runs from the first to the last of a run of **independent** changes: separate changes that were never propagated and aren't a propagation themselves. It needs:
+- At least two of them: `MIN_SEPARATE_CHANGES` in `Divergence.rsc`. The number is our choice: a single one may be a forgotten update. The count for at least one is printed too.
+- The copies are a clone pair at every commit of the period, and aren't identical at its end.
+
+Changes to both copies inside the period belong to it. A late propagation, or a commit where the two aren't a clone pair, ends the run.
+
+### Pattern histories
+
+A pair's history is split into **periods**, each showing one pattern, so that you can see when a pattern held and what came after it. A **late propagation period** runs from the separate change to its propagation; overlapping ones are merged. The others are described above. Where periods would overlap, late propagation comes first, then divergence, then boiler-plating. A period also records how many changes make it, and whether it's still **open**: it's the pair's last period and the pair is still followed at the last analysed commit (a late propagation has ended by definition).
+
+A pair **has a pattern if it has a period of it**, so a pair can be boiler-plating for years and diverge later. `pairs.csv` gives the patterns in order (`sequence`, e.g. `boilerplate>late_propagation`) and how the history ends (`ending`): `alive` (still followed at the last commit), `class_ended` (OmniCCG's clone class ended), `copy_left` (one copy left the class, or couldn't be followed), `unseen` (NiCad stopped reporting both copies). `periods.csv` has every period.
+
+The detection prints **how patterns change**: each period followed by the next, and the last one by the ending. It counts pairs, and distinct commits in a lineage, because one commit can move many pairs of one class at once.
+
+### Outcomes
+
+In `pairs.csv` each pair also has one outcome, the first that applies, so that the outcomes of all pairs add up to 100%: `not_followed` (seen in only one version), `late_propagation`, `divergence`, `stopped_being_clones`, `inconsistent_only`, `boilerplate`, `other` (one copy changed, but only while the two weren't a clone pair), `consistent_only`, `unchanged`.
 
 ### Reading the report
 
 The report has one section per pattern and one card per pair. Each line on a card is one of the two copies, followed across the commits where its clone class changed:
 - A filled dot means the copy's code changed at that commit; a hollow dot means it didn't.
 - For late propagation, an amber band runs from the commit where the copies diverged to the one where they caught up, and the copy left behind is dashed.
-- For boiler-plating, green bands mark the commits where both copies changed together.
-- For divergence, amber bands mark the commits where one copy changed without the other.
+- For boiler-plating, green bands mark the commits where both copies got the same edit (outside large commits).
+- For divergence, amber bands mark the independent changes: one copy changed, and the other never got that edit.
 - The text under the title gives NiCad's similarity of the pair at the first and latest commit.
 
 Hover over a dot for the file, lines and commit.
@@ -134,17 +171,40 @@ Below the chart is the code of both copies at one commit, starting at the patter
 - **Changes in this commit** shows what each copy gained (+) and lost (−) since the previous version shown.
 - **Differences between the copies** lines the two up and marks what differs (≠).
 
-Indentation is ignored in both. Results from before `code.tsv` was saved have no code to show.
+Indentation is ignored in both. A change of layout or comments only isn't marked as a change.
+
+The last section, **Pattern histories**, shows every pair with a pattern as one line over the analysed commits, with the years above:
+- Coloured blocks are its periods (orange: late propagation, blue: divergence, aqua: boiler-plating); the grey line is how long the pair was followed, and a short bar marks where its history ended before the last commit. The text below names the periods and the ending.
+- Faint vertical lines are large commits.
+- Two tables count how patterns change, and the most common sequences. Choose a row, or a button above the list, to show only those pairs.
+- Choose a line to open the pair's chart and code; clicking a block opens it at that period's first commit.
+
+If the code of all these pairs would make the page larger than 25 MB, it's left out of this section.
+
+## Experiments
+
+`experiments/` runs the tool on a sample of `repos_combined.json`:
+
+```bash
+python3 experiments/sample.py               # draw 30 repositories (10 per size stratum, fixed seed)
+.venv/bin/python experiments/run.py --plan  # clone them, count the commits, estimate the time
+.venv/bin/python experiments/run.py         # analyse them, 6 at a time; restart it to resume
+.venv/bin/python experiments/rq1.py         # RQ1: tables and figures in experiments/rq1/
+```
+
+`run.py` analyses several repositories at once, one process each (`--jobs N`, default 6); one repository's commits are analysed one after another, on one core. Each repository gets at most `--memory GB` (default 12, without swap; the pattern detection of a medium project, such as error-prone, peaked at 7.2 GB): a job that needs more is stopped and recorded as `out_of_memory`, instead of slowing down the machine. This uses systemd (`systemd-run --user`); without it, there is no limit, and on a cluster the scheduler's limit applies. Java gets three quarters of it. `--max-commits N` (default 3,000) analyses at most the newest N main-line commits before 2020 of a repository.
+
+`runs.csv` records what happened to each repository and the commit it was cloned at. Clones and results are in `experiments/data/`, which isn't in Git.
 
 ## Limitations
 
-- **What OmniCCG analyses:** only `.java` files. It skips files with "test" in their name, and only committed history counts. It walks every branch (`git log --all`), and it works on a fresh clone, so your repository isn't changed.
+- **What OmniCCG analyses:** only `.java` files. It skips files with "test" in their name, and only committed history counts. Without `--main-line` it walks every branch (`git log --all`). It works on a fresh clone, so your repository isn't changed.
 - **No method names:** OmniCCG's output has none, so boiler-plating can't check the paper's "very similar names", and "same subsystem" is approximated by "same directory".
 - **Copies that become identical:** when a late propagation makes the copy left behind identical to the other copy, OmniCCG records no change, so that case can't be detected.
-- **Unproven catch-up:** the genealogy has no code, so it can't be checked that the late change was the *same* change.
+- **Same edit:** judged from tokens, and calibrated on one project (dnsjava, 46 cases, labelled by reading them). A propagation made with different code, or one that copies less than half of an edit, is missed.
 - **Several versions per commit:** OmniCCG sometimes records several versions of a lineage for one commit. The patterns use the last one per commit.
 - **Old line numbers:** in a version where a copy's code didn't change, OmniCCG keeps the line numbers of its last change, even if the code has moved. Pairs are therefore matched by file and code hash, not lines, and the report uses NiCad's line numbers where they are unambiguous. In a lineage's last version, OmniCCG can also repeat copies whose code has since changed; a commit counts for a pair only if NiCad saw both copies there.
-- **Pairs within a lineage:** pairs are taken from one lineage. If OmniCCG splits a class into two lineages, a pair across the split ends there.
+- **Pairs across lineages:** a pair is followed into another lineage only if both copies have exactly the same code at the next commit. If the code changed right where OmniCCG split or ended the class, the pair ends there.
 - **Counting pairs:** a class of n copies has up to n(n−1)/2 pairs, and pairs of one class share copies, so they aren't independent.
 - **Divergence:** a commit where both copies changed counts as changing together, even if each was edited differently. Only pairs within NiCad's threshold (30% difference) count as clone pairs, so only mild divergence is found. The separate changes of a recent divergence may still be caught up later.
 - **Matching copies:** a copy that is renamed or moved and changed at once isn't followed. The report's tracks number the copies in each file by line order, so they can differ from the detection's matching when copies are added to or removed from a file.
@@ -154,16 +214,23 @@ Indentation is ignored in both. Results from before `code.tsv` was saved have no
 ```
 install.sh          setup
 run.sh              OmniCCG, then the pattern detection, then the report
-clone_evo.py        runs OmniCCG on a fresh clone of the repository (--first/--last, --out); saves NiCad's pairs
+clone_evo.py        runs OmniCCG on a fresh clone of the repository; runs NiCad on changed files only; saves its pairs
 patterns/           the Rascal project
   src/Patterns.rsc        entry point: runs the detections, prints them, writes the report
   src/Genealogy.rsc       reads ccg_data.xml; matches copies; writes patterns.html from report.html
-  src/Pairs.rsc           reads pairs/; follows clone pairs
+  src/Pairs.rsc           reads pairs/; follows clone pairs, also across lineages
+  src/Code.rsc            tokens and edits: what changed, and whether two edits are the same
+  src/Commits.rsc         commits.tsv; large commits
   src/LatePropagation.rsc the late propagation rule
   src/Boilerplate.rsc     the boiler-plating rule
   src/Divergence.rsc      the divergence rule
+  src/Periods.rsc         the periods of each pair, how patterns change; periods.csv
+  src/Outcome.rsc         one outcome per pair; pairs.csv
+  test/, test.sh          the tests of the pattern detection (test/Fixtures.rsc: small example histories)
   report.html             the report's template
   pom.xml                 Maven setup for the Rascal project
+experiments/        sampling, running and analysing many repositories; calibration/ of the "same edit" test
+tests/              tests of clone_evo.py and experiments/run.py
 select_repos.py     selects candidate repositories with GitHub's GraphQL API
 bruno_script.js     selects candidate repositories with GitHub's REST API (runs inside Bruno)
 *.jsonl, repos_combined.json    the selected repositories

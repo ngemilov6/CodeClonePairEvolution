@@ -161,8 +161,9 @@ data Following = following(list[map[int, str]] keys, list[Transition] transition
 list[Transition] transitions(Lineage l) = followCopies(l).transitions;
 
 // A copy keeps its key for as long as it can be followed, so keys can be
-// compared between transitions. Where matching is ambiguous, all keys are new.
-// A key that is lost never comes back.
+// compared between transitions. In a file whose copies can't be told apart,
+// the copies left unmatched get new keys; the other copies keep theirs. A key
+// that is lost never comes back.
 Following followCopies(Lineage l) {
     if (l == [])
         return following([], []);
@@ -181,7 +182,7 @@ Following followCopies(Lineage l) {
         after = l[i + 1];
         m = matchCopies(before.copies, after.copies);
         canMatch = !m.ambiguous;
-        list[tuple[int, int]] pairs = canMatch ? m.pairs : [];
+        list[tuple[int, int]] pairs = m.pairs;
         
         map[int, str] newKeys = (n : oldKeys[b] | <b, n> <- pairs);
         kept = {newKeys[n] | n <- newKeys};
@@ -260,11 +261,12 @@ value transitionJson(Transition t)
 
 value transitionsJson(Lineage l) = [transitionJson(t) | t <- transitions(l)];
 
-loc writeReport(loc results, int lineages, int pairs, list[map[str, value]] patterns, str code) {
-    map[str, value] report = ("results"  : results.path,
-                              "lineages" : lineages,
-                              "pairs"    : pairs,       
-                              "patterns" : patterns     );
+loc writeReport(loc results, int lineages, int pairs, list[map[str, value]] patterns, value histories, str code) {
+    map[str, value] report = ("results"   : results.path,
+                              "lineages"  : lineages,
+                              "pairs"     : pairs,
+                              "patterns"  : patterns,
+                              "histories" : histories);
     
     str json = replaceAll(asJSON(report), "\</", "\<\\/");
     loc page = results + "patterns.html";
