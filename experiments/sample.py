@@ -5,7 +5,8 @@
 
 The list is split into three equally large strata by the number of commits it
 gives for each repository (its field commits_2017_2019, which counts from 2016).
-From each, PER_STRATUM repositories are drawn at random, then as many reserves.
+SAMPLE_SIZE repositories are drawn at random, as evenly over the strata as they
+divide (the first strata get one more), then as many reserves per stratum.
 The same SEED always gives the same sample.
 """
 import csv
@@ -14,7 +15,7 @@ import random
 from pathlib import Path
 
 SEED = 2026
-PER_STRATUM = 10
+SAMPLE_SIZE = 100
 STRATA = ["small", "medium", "large"]
 HERE = Path(__file__).resolve().parent
 
@@ -29,10 +30,11 @@ def strata(repos):
 def draw(repos):
     chooser = random.Random(SEED)
     rows = []
-    for name, group in strata(repos).items():
-        for i, repo in enumerate(chooser.sample(group, 2 * PER_STRATUM)):
+    for n, (name, group) in enumerate(strata(repos).items()):
+        size = SAMPLE_SIZE // len(STRATA) + (n < SAMPLE_SIZE % len(STRATA))
+        for i, repo in enumerate(chooser.sample(group, 2 * size)):
             rows.append({"repo": repo["full_name"], "url": repo["html_url"], "stratum": name,
-                         "role": "selected" if i < PER_STRATUM else "reserve", "order": i + 1,
+                         "role": "selected" if i < size else "reserve", "order": i + 1,
                          "created": repo["year"], "listed_commits_2016_2019": repo["commits_2017_2019"]})
     return rows
 

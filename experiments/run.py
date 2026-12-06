@@ -5,6 +5,7 @@
     .venv/bin/python experiments/run.py             analyse them, 6 at a time
     .venv/bin/python experiments/run.py --first 1   only the first 1 of each stratum
     .venv/bin/python experiments/run.py --only owner/name ...
+    .venv/bin/python experiments/run.py --part 1/2  half of the sample, for one of two machines
 
 Analyses every main-line commit before 2020 that changes Java code. Results go to
 experiments/data/results/<owner>__<name>/; experiments/runs.csv says what happened
@@ -182,6 +183,16 @@ def choose(rows, first, pool) -> tuple:
     return chosen, replaced, failed
 
 
+def part(rows, which: str) -> list:
+    """Part K of N of the sample ("K/N"): the rows whose order in their stratum is
+    K, K + N, K + 2N, ... Each part gets its share of every stratum, selected and
+    reserves alike, so its replacements come from its own reserves."""
+    k, n = (int(x) for x in which.split("/"))
+    if not 1 <= k <= n:
+        raise SystemExit(f"--part {which}: K must be between 1 and N")
+    return [r for r in rows if (int(r["order"]) - 1) % n == k - 1]
+
+
 def write_runs(runs) -> None:
     with (HERE / "runs.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=RUN_FIELDS, extrasaction="ignore")
@@ -215,11 +226,14 @@ def main() -> int:
                         help="analyse at most the newest N main-line commits before 2020 (default: 3000)")
     parser.add_argument("--first", type=int, help="only the first so many of each stratum")
     parser.add_argument("--only", nargs="+", metavar="OWNER/NAME", help="only these, of the sample's selection or reserves")
+    parser.add_argument("--part", metavar="K/N", help="only part K of N of the sample, to split it over N machines")
     parser.add_argument("--again", action="store_true", help="also run finished repositories again")
     args = parser.parse_args()
 
     with (HERE / "sample.csv").open(newline="") as f:
         rows = list(csv.DictReader(f))
+    if args.part:
+        rows = part(rows, args.part)
     with ThreadPoolExecutor(4) as pool:
         if args.only:
             plans = list(pool.map(clone, [r for r in rows if r["repo"] in args.only]))

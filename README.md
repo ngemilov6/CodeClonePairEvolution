@@ -186,13 +186,16 @@ If the code of all these pairs would make the page larger than 25 MB, it's left 
 `experiments/` runs the tool on a sample of `repos_combined.json`:
 
 ```bash
-python3 experiments/sample.py               # draw 30 repositories (10 per size stratum, fixed seed)
+python3 experiments/sample.py               # draw 100 repositories (34/33/33 per size stratum, fixed seed)
 .venv/bin/python experiments/run.py --plan  # clone them, count the commits, estimate the time
 .venv/bin/python experiments/run.py         # analyse them, 6 at a time; restart it to resume
+.venv/bin/python experiments/run.py --part 1/2   # only half of them; --part 2/2 on a second machine
 .venv/bin/python experiments/rq1.py         # RQ1: tables and figures in experiments/rq1/
 ```
 
 `run.py` analyses several repositories at once, one process each (`--jobs N`, default 6); one repository's commits are analysed one after another, on one core. Each repository gets at most `--memory GB` (default 12, without swap; the pattern detection of a medium project, such as error-prone, peaked at 7.2 GB): a job that needs more is stopped and recorded as `out_of_memory`, instead of slowing down the machine. This uses systemd (`systemd-run --user`); without it, there is no limit, and on a cluster the scheduler's limit applies. Java gets three quarters of it. `--max-commits N` (default 3,000) analyses at most the newest N main-line commits before 2020 of a repository.
+
+`--part K/N` splits the sample over N machines: each takes the repositories at positions K, K + N, ... of every stratum, reserves included, so a repository that is replaced is replaced from the same part. Each machine writes its own `runs.csv`; combine them afterwards.
 
 `runs.csv` records what happened to each repository and the commit it was cloned at. Clones and results are in `experiments/data/`, which isn't in Git.
 
