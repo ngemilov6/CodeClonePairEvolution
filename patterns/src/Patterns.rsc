@@ -47,12 +47,14 @@ int main(list[str] args) {
         println("Run OmniCCG again (run.sh without --patterns-only).");
         return 1;
     }
-    lineages = readLineages(results + "ccg_data.xml");
+    // lineages.xml: ccg_data.xml with only the last version per commit, all this
+    // uses (perCommit); results from before have only ccg_data.xml.
+    lineages = readLineages(exists(results + "lineages.xml") ? results + "lineages.xml" : results + "ccg_data.xml");
     analysed = readCommits(results);
     large = largeCommits(analysed);
     nrs = sort([c.nr | c <- analysed]);
     maxNr = nrs == [] ? 0 : nrs[size(nrs) - 1];
-    detected = readPairs(results + "pairs", commits(lineages));
+    detected = readPairs(results + "pairs", versionCopies(lineages));
     tokens = readTokens(results, {<c.file, c.hash> | l <- lineages, v <- l, c <- v.copies});
     perLineage = [h | i <- [0..size(lineages)], h <- pairHistories(i, lineages[i], detected, tokens)];
     pairs = joinBreaks(perLineage, nrs);
@@ -96,7 +98,7 @@ int main(list[str] args) {
     shown = [h | <h, _> <- late] + [h | <h, _> <- boiler] + [h | <h, _> <- diverged];
     withPeriods = [i | i <- [0..size(pairs)], periodsOf[i] != []];
     historyPairs = [pairs[i] | i <- withPeriods];
-    positions = readPositions(results + "pairs", {pv.version.commit | h <- shown + historyPairs, pv <- h.versions});
+    positions = readPositions(results + "pairs", pairCopies(shown + historyPairs));
     // The code of every pair with a period, unless the page would get too large.
     code = codeJson(results, shown + historyPairs);
     bool withCode = size(code) <= MAX_CODE;

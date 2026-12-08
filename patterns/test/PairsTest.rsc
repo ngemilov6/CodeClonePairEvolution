@@ -2,6 +2,7 @@ module PairsTest
 import IO;
 import String;
 import List;
+import Map;
 import Genealogy;
 import Pairs;
 import LatePropagation;
@@ -142,5 +143,23 @@ int main(list[str] args) {
   shown = asJSON(pairJson(p1(cos), ()));
   check("report: a change of layout is not shown as a change", size(findAll(shown, "\"changed\":true")) == 1 && size(findAll(shown, "\"changed\":false")) == 5);
   check("code.tsv: the code is the last field", codeField("d/A.java\t12\t[\"x\",\";\"]\t\"x;\"") == "\"x;\"");
+  // pairs/: only the pairs of the versions' copies are kept
+  three = [v(1, [<"d/A",1,"a">, <"d/B",1,"b">, <"d/C",1,"c">]), v(2, [<"d/A",1,"a2">, <"d/B",1,"b">, <"d/C",1,"c">])];
+  loc folder = |cwd:///pairs-test/|;
+  mkDirectory(folder);
+  str pairLine(str f1, str h1, int s1, str f2, str h2, int s2, int similarity) = "<f1>\t<s1>\t<s1 + 5>\t<h1>\t<f2>\t<s2>\t<s2 + 5>\t<h2>\t<similarity>";
+  // c1: C's only clone is a copy of no version; Y and Z are no version's copies
+  writeFile(folder + "c1.tsv", intercalate("\n", [pairLine("d/A","a",1,"d/B","b",1,90), pairLine("d/A","a",1,"d/Z","z",9,80),
+                                                  pairLine("d/Y","y",3,"d/Z","z",9,70), pairLine("d/C","c",1,"d/Y","y",3,75),
+                                                  pairLine("d/A","a",20,"d/C","c",1,60)]) + "\n");
+  writeFile(folder + "c2.tsv", intercalate("\n", [pairLine("d/B","b",1,"d/C","c",1,85), pairLine("d/A","a2",1,"d/Z","z",9,80)]) + "\n");
+  everything = readAllPairs(folder, {"c1", "c2"});
+  kept = readPairs(folder, versionCopies([three]));
+  check("pairs of version copies only: the same pair histories", hs(three, kept) == hs(three, everything));
+  check("...from fewer pairs", size(kept["c1"][<"d/A", "a">]) < size(everything["c1"][<"d/A", "a">]) && <"d/Y", "y"> notin kept["c1"]);
+  placesAll = readAllPositions(folder, {"c1", "c2"});
+  placesKept = readPositions(folder, pairCopies(hs(three, kept)));
+  check("places of pair copies only: the same report", [pairJson(h, placesKept) | h <- hs(three, kept)] == [pairJson(h, placesAll) | h <- hs(three, everything)]);
+  check("...with a copy found in two places", placesKept["c1"][<"d/A", "a">] == {<1, 6>, <20, 25>});
   return 0;
 }

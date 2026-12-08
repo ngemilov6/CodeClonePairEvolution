@@ -5,9 +5,10 @@
              [--first N | --last N] [--rename blind|none]
 
 Writes ccg_data.xml and ccg_metrics.xml to <repo-dir>/clone-results/, or to --out DIR,
-NiCad's clone pairs of every analysed commit to pairs/<commit>.tsv there, the
-code of the copies to code.tsv, the analysed commits to commits.tsv, and the
-commits NiCad failed on, if any, to skipped.txt.
+NiCad's clone pairs of every analysed commit that the pattern detection can
+look up to pairs/<commit>.tsv there, the code of the copies to code.tsv, the
+analysed commits to commits.tsv, and the commits NiCad failed on, if any, to
+skipped.txt.
 Your repository is never changed: OmniCCG works on a fresh clone of it.
 """
 import argparse
@@ -154,6 +155,27 @@ class Functions:
         self.digests = {}  # file -> digest of its content at this commit
         self.previous_digests = {}  # the same, at the commit before
         self.commits = 0  # how many commits were started
+        self.files = []  # every file of OmniCCG's copy of the code at this commit
+        self.copy = self.checkout = None  # OmniCCG's copy of the code and the checkout it copies, ending in "/"
+
+    def place(self, copy: Path, checkout: Path) -> None:
+        self.copy, self.checkout = str(copy) + os.sep, str(checkout) + os.sep
+
+    def digest_of(self, file):
+        """The digest of a Java file of this commit, or None. OmniCCG names a file
+        by its path in its copy of the code (dataset/production/) or in the
+        checkout it copied it from (repo/): the same content."""
+        path = str(file)
+        digest = self.digests.get(path)
+        if digest is None and self.checkout and path.startswith(self.checkout):
+            digest = self.digests.get(self.copy + path[len(self.checkout):])
+        return digest
+
+    def list(self, production: Path) -> list:
+        """Note every file of OmniCCG's copy of the code at this commit, and
+        return the Java files NiCad analyses, as java_files does."""
+        self.files = [file for file in sorted(production.rglob("*")) if file.is_file()]
+        return [file for file in self.files if file.suffix == ".java"]
 
     def next_commit(self) -> None:
         """Forget the files seen in neither this commit nor the one before."""
@@ -201,16 +223,49 @@ class Functions:
 
     @staticmethod
     def run(command, text: str) -> str:
-        def deep_stack():  # as in NiCad's Extract script (ulimit -s hard)
-            hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
-            resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
+        """Run a NiCad program on text. Its stack limit is set by deep_stack."""
         try:
             return subprocess.run([str(c) for c in command], input=text.encode("utf-8", "surrogateescape"),
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120,
-                                  preexec_fn=deep_stack).stdout.decode("utf-8", "surrogateescape")
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=120).stdout.decode("utf-8", "surrogateescape")
         except subprocess.TimeoutExpired:
             print(f"Skipped (NiCad took over 120 s): {command}")
             return ""
+
+
+def deep_stack() -> None:
+    """Give NiCad's programs all the stack they may have, as NiCad's own scripts
+    do (ulimit -s hard), by setting it once here for every process started.
+    Setting it in each new process (preexec_fn) makes Python copy its own memory
+    to start the process, which with a large genealogy (gigabytes, by the end of
+    a long history) costs more than the program itself."""
+    hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+    resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
+
+
+class Remembered:
+    """A function of a Java file's content (and of other arguments, such as
+    lines), computed once per content, like Functions: what is remembered are
+    the files of this commit and of the one before. A file that isn't a Java
+    file of this commit is computed every time."""
+
+    def __init__(self, compute, functions: Functions):
+        self.compute, self.functions = compute, functions
+        self.commit, self.now, self.before = 0, {}, {}  # digest -> {arguments: result}
+
+    def __call__(self, file, *arguments):
+        digest = self.functions.digest_of(file)
+        if digest is None:
+            return self.compute(file, *arguments)
+        if self.commit != self.functions.commits:
+            self.before = self.now if self.commit == self.functions.commits - 1 else {}
+            self.now, self.commit = {}, self.functions.commits
+        results = self.now.get(digest)
+        if results is None:
+            results = self.now[digest] = self.before.get(digest, {})
+        if arguments not in results:
+            results[arguments] = self.compute(file, *arguments)
+        return results[arguments]
 
 
 def java_files(production: Path) -> list:
@@ -218,8 +273,10 @@ def java_files(production: Path) -> list:
     return [file for file in sorted(production.rglob("*")) if file.suffix == ".java" and file.is_file()]
 
 
-def detect_clones(out: Path, rename: str) -> None:
-    """Run NiCad's clone detection itself, instead of OmniCCG's call of nicad6.
+def detect_clones(out: Path, rename: str) -> "Genealogy":
+    """Run NiCad's clone detection itself, instead of OmniCCG's call of nicad6,
+    and OmniCCG's genealogy analysis as Genealogy. Returns the latter: its
+    write_pairs must be called when OmniCCG is done.
 
     The same NiCad programs and parameters as nicad6's default.cfg (functions,
     threshold 0.30, at least 6 lines, clustered), but with identifiers renamed
@@ -227,13 +284,14 @@ def detect_clones(out: Path, rename: str) -> None:
 
     It also saves what OmniCCG doesn't keep. NiCad's clone classes join
     overlapping pairs: in a class A, B, C, the copies A and C need not be clones.
-    pairs/<commit>.tsv says which are. Each line is one pair: file, start line,
-    end line and code hash of both copies, then NiCad's similarity in percent.
-    Paths are relative to the repository, like the copies in ccg_data.xml. The
-    hash is OmniCCG's own, of the original code (not renamed), so a pair can be
-    matched to the copies in ccg_data.xml even where OmniCCG kept old line
-    numbers. Python randomises hash() per process, so it can only be computed
-    here, during OmniCCG's run.
+    pairs/<commit>.tsv says which are, for the copies of the clone class
+    versions that ccg_data.xml gives that commit (see Genealogy.found). Each
+    line is one pair: file, start line, end line and code hash of both copies,
+    then NiCad's similarity in percent. Paths are relative to the repository,
+    like the copies in ccg_data.xml. The hash is OmniCCG's own, of the original
+    code (not renamed), so a pair can be matched to the copies in ccg_data.xml
+    even where OmniCCG kept old line numbers. Python randomises hash() per
+    process, so it can only be computed here, during OmniCCG's run.
     """
     shutil.rmtree(out / "pairs", ignore_errors=True)
     (out / "pairs").mkdir(parents=True)
@@ -251,6 +309,8 @@ def detect_clones(out: Path, rename: str) -> None:
     stored = set()
     nicad = Path(omniccg.core.__file__).parent / "tools" / "NiCad"
     functions = Functions(nicad, rename)
+    genealogy = Genealogy(out / "pairs", functions)
+    deep_stack()
 
     def tool(name, *args) -> str:
         result = subprocess.run([str(nicad / "tools" / name), *args], stdout=subprocess.PIPE,
@@ -266,17 +326,18 @@ def detect_clones(out: Path, rename: str) -> None:
         work = production.parent
         if not numbers:
             numbers.update(history_numbers(Path(ctx.paths.hist_file).read_text(errors="replace")))
+        functions.place(production, Path(ctx.paths.repo_dir))
         functions.next_commit()
         try:
             extracted = work / "functions.xml"
             with extracted.open("w", encoding="utf-8", errors="surrogateescape") as f:
-                for file in java_files(production):
+                for file in functions.list(production):
                     f.write(functions.of(file))
             found = work / "pairs.xml"
             xml = tool("clonepairs.x", str(extracted), "0.30", "6", "2500")
             found.write_text(xml, encoding="utf-8", errors="surrogateescape")
             clustered = tool("cloneclasses.x", str(found))
-            lines = pair_lines(ET.fromstring(clean(xml)), production)
+            pairs = pair_lines(ET.fromstring(clean(xml)), production)
             ET.fromstring(clean(clustered))
         except (RuntimeError, ET.ParseError, OSError) as e:
             # One bad commit must not end the run: it counts as not analysed.
@@ -292,54 +353,515 @@ def detect_clones(out: Path, rename: str) -> None:
                 f.write(f"{nr}\t{commit}\t{day}\t{len(functions.digests)}\t"
                         f"{functions.changed()}\n")
         classes.write_text(clean(clustered), encoding="utf-8")
-        (out / "pairs" / f"{commit}.tsv").write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+        genealogy.found(commit, pairs)
 
     def clean(xml: str) -> str:
         return xml.encode("utf-8", "replace").decode("utf-8")
 
     def pair_lines(root, production) -> list:
-        lines = []
-        for clone in root.iter("clone"):
-            fields = []
-            for s in clone.findall("source"):
-                file, start, end = s.get("file"), int(s.get("startline")), int(s.get("endline"))
-                path, code_hash = os.path.relpath(file, production), str(hash(omniccg.core.GetCloneFragment(file, start, end)))
-                fields += [path, str(start), str(end), code_hash]
-                if (path, code_hash) not in stored:
-                    stored.add((path, code_hash))
-                    store_code(path, code_hash, file, start, end)
-            lines.append("\t".join(fields + [clone.get("similarity")]))
-        return lines
+        """NiCad's clone pairs as (copies, line of pairs/<commit>.tsv), a copy being (file, code hash)."""
+        pairs, paths, prefix = [], {}, str(production) + os.sep
+        texts, new_code = {}, []  # the lines of each file read, and the lines code.tsv gets at this commit
+        try:
+            for clone in root.iter("clone"):
+                fields, copies = [], []
+                for s in clone.findall("source"):
+                    file, start, end = s.get("file"), int(s.get("startline")), int(s.get("endline"))
+                    path = paths.get(file)
+                    if path is None:  # relative to the copy of the code; relpath is slow for every copy of every pair
+                        path = paths[file] = file[len(prefix):] if file.startswith(prefix) else os.path.relpath(file, production)
+                    code_hash = str(hash(omniccg.core.GetCloneFragment(file, start, end)))
+                    fields += [path, str(start), str(end), code_hash]
+                    copies.append((path, code_hash))
+                    if (path, code_hash) not in stored:
+                        stored.add((path, code_hash))
+                        new_code.append(code_line(path, code_hash, file, start, end, texts))
+                pairs.append((tuple(copies), "\t".join(fields + [clone.get("similarity")])))
+        finally:
+            if new_code:
+                with code_file.open("a", encoding="utf-8") as f:
+                    f.writelines(new_code)
+        return pairs
 
-    def store_code(path, code_hash, file, start, end) -> None:
-        text = "\n".join(Path(file).read_text(encoding="utf-8", errors="replace").splitlines()[start - 1:end])
-        with code_file.open("a", encoding="utf-8") as f:
-            f.write(f"{path}\t{code_hash}\t{json.dumps(tokens(text))}\t{json.dumps(text).replace('</', '<' + chr(92) + '/')}\n")
+    def code_line(path, code_hash, file, start, end, texts: dict) -> str:
+        """A copy's line of code.tsv. texts: the lines of the files read at this commit."""
+        lines = texts.get(file)
+        if lines is None:
+            lines = texts[file] = Path(file).read_text(encoding="utf-8", errors="replace").splitlines()
+        text = "\n".join(lines[start - 1:end])
+        return f"{path}\t{code_hash}\t{json.dumps(tokens(text))}\t{json.dumps(text).replace('</', '<' + chr(92) + '/')}\n"
 
     omniccg.core.RunCloneDetection = detect
-    remember_by_content(functions.digests)
+    omniccg.core.RunGenealogyAnalysis = genealogy
+    remember_by_content(functions)
+    return genealogy
 
 
-def remember_by_content(digests: dict) -> None:
-    """Compute the method name and the code hash of a function once per content.
+def remember_by_content(functions: Functions) -> None:
+    """Compute the method name and the code of a copy once per content of its file.
 
-    OmniCCG parses the whole file for each function, twice per commit.
+    OmniCCG parses the whole file for each copy, twice per commit.
     """
-    def remembered(compute):
-        known = {}
+    omniccg.core.get_enclosing_java_method = Remembered(MethodNames(functions), functions)
+    omniccg.core.GetCloneFragment = Remembered(omniccg.core.GetCloneFragment, functions)
 
-        def lookup(file, start, end):
-            digest = digests.get(str(file))
-            if digest is None:
-                return compute(file, start, end)
-            key = (digest, start, end)
-            if key not in known:
-                known[key] = compute(file, start, end)
-            return known[key]
-        return lookup
 
-    omniccg.core.get_enclosing_java_method = remembered(omniccg.core.get_enclosing_java_method)
-    omniccg.core.GetCloneFragment = remembered(omniccg.core.GetCloneFragment)
+class MethodNames:
+    """OmniCCG's get_enclosing_java_method, with the same result, parsing a file
+    once per content instead of once per copy in it: OmniCCG strips the comments
+    of the whole file, character by character, for every copy. The parse
+    (methods_by_line) and the choice for a copy (enclosing_method) are OmniCCG's
+    code, split in two."""
+
+    def __init__(self, functions: Functions):
+        self.parsed = Remembered(methods_by_line, functions)
+
+    def __call__(self, file_path, startline, endline):
+        return enclosing_method(*self.parsed(file_path), startline, endline)
+
+
+def methods_by_line(file_path) -> tuple:
+    """The first half of OmniCCG's get_enclosing_java_method: the file's lines
+    without comments, and the method each line is in."""
+    names = omniccg.get_method_name
+    with vars(names).get("open", open)(file_path, "r", encoding="utf-8") as f:  # accept_any_encoding's, if set
+        raw = f.read()
+
+    src = names._strip_comments(raw)
+    lines = src.splitlines()
+
+    brace_depth = 0
+    current_method = None
+    method_stack = []
+    line_to_method = {}
+    sig_buf = []
+    awaiting_body_for = None
+
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if awaiting_body_for is None and current_method is None:
+            if (
+                "(" in stripped
+                or stripped.startswith("@")
+                or re.search(
+                    r"\b(public|protected|private|static|final|abstract|synchronized|native|strictfp)\b",
+                    stripped,
+                )
+            ):
+                sig_buf.append(stripped)
+                joined = " ".join(sig_buf)
+                if ")" in joined:
+                    name = names._is_method_signature(joined)
+                    if name:
+                        awaiting_body_for = name
+                    if joined.rstrip().endswith(";"):
+                        sig_buf = []
+                        awaiting_body_for = None
+            else:
+                sig_buf = []
+
+        opens = names.BLOCK_START_RE.findall(line)
+        closes = names.BLOCK_END_RE.findall(line)
+
+        if awaiting_body_for and opens:
+            method_stack.append((awaiting_body_for, brace_depth))
+            current_method = awaiting_body_for
+            awaiting_body_for = None
+            sig_buf = []
+        brace_depth += len(opens)
+
+        if current_method:
+            line_to_method[idx] = current_method
+
+        if closes:
+            brace_depth -= len(closes)
+            while method_stack and brace_depth <= method_stack[-1][1]:
+                method_stack.pop()
+                current_method = method_stack[-1][0] if method_stack else None
+
+        if awaiting_body_for:
+            joined = " ".join(sig_buf)
+            if joined.rstrip().endswith(";"):
+                awaiting_body_for = None
+                sig_buf = []
+    return lines, line_to_method
+
+
+def enclosing_method(lines, line_to_method, startline, endline):
+    """The second half of OmniCCG's get_enclosing_java_method: the method that
+    covers most of the lines, or else a signature up to 50 lines above."""
+    startline = max(1, startline)
+    endline = max(startline, endline)
+
+    coverage = {}
+    for ln in range(startline, min(endline, len(lines)) + 1):
+        if ln in line_to_method:
+            coverage[line_to_method[ln]] = coverage.get(line_to_method[ln], 0) + 1
+
+    if coverage:
+        return max(coverage.items(), key=lambda kv: kv[1])[0]
+
+    lookback = max(1, startline - 50)
+    text_above = "\n".join(lines[lookback - 1: startline])
+    candidate = None
+    acc = []
+    for raw_line in text_above.splitlines():
+        s = raw_line.strip()
+        if s.startswith("@") or "(" in s or re.search(
+            r"\b(public|protected|private|static|final|abstract|synchronized|native|strictfp)\b",
+            s,
+        ):
+            acc.append(s)
+        else:
+            acc = []
+        joined = " ".join(acc)
+        if "{" in s and joined:
+            name = omniccg.get_method_name._is_method_signature(joined)
+            if name:
+                candidate = name
+            acc = []
+    return candidate
+
+
+def pattern(before, now) -> tuple:
+    """OmniCCG's GetPattern of a lineage's last clone class and the class that
+    continues it, with a set instead of comparing every copy with every copy:
+    the evolution (by the number of copies) and the change (by their code)."""
+    if len(before.fragments) == len(now.fragments):
+        evolution = "Same"
+    elif len(before.fragments) > len(now.fragments):
+        evolution = "Subtract"
+    else:
+        evolution = "Add"
+    # Of the class with fewer copies (now, if as many), how many have code the other has
+    known, compared = (before, now) if evolution in ("Same", "Subtract") else (now, before)
+    codes = {f.function_hash for f in known.fragments}
+    matched = sum(f.function_hash in codes for f in compared.fragments)
+    change = "Same" if matched == len(compared.fragments) else "Consistent" if matched == 0 else "Inconsistent"
+    return evolution, change
+
+
+def check_double_match(original, first, second) -> int:
+    """OmniCCG's CheckDoubleMatch, with sets: 1 or 2 if only the first or only
+    the second class has a copy in the same file as a copy of the original, at
+    the same line or with the same code; 0 otherwise."""
+    def strict(clone_class) -> bool:
+        lines = {(f.file, f.ls) for f in clone_class.fragments}
+        codes = {(f.file, f.function_hash) for f in clone_class.fragments}
+        return any((f.file, f.ls) in lines or (f.file, f.function_hash) in codes for f in original.fragments)
+    a, b = strict(first), strict(second)
+    return 0 if a == b else 1 if a else 2
+
+
+class Genealogy:
+    """OmniCCG's genealogy analysis (RunGenealogyAnalysis), with the same result.
+
+    At every commit OmniCCG continues each clone class in the first lineage, in
+    the order the lineages were started (ended ones too), whose last version has
+    a copy in the same file and method as a copy of the class. It finds that
+    lineage by comparing the class with every lineage, copy by copy: with
+    hundreds of thousands of clone pairs (eclipselink) that takes minutes per
+    commit. Here the lineages are indexed by the files and methods of their
+    last version, the candidates are tried in OmniCCG's order, and classes are
+    compared with sets (pattern, check_double_match).
+
+    It also computes OmniCCG's density of clones (Density), and writes NiCad's
+    clone pairs (found).
+    """
+    COPY = re.compile(r"cloned_repositories/[^/]+/repo/(.*)$")  # Genealogy.rsc's relative()
+
+    def __init__(self, pairs: Path, functions: Functions):
+        self.folder = pairs
+        self.places = {}  # (file, method) -> the numbers of the lineages whose last version has a copy there
+        self.last = []  # per lineage: the (file, method) of its last version's copies
+        self.given = {}  # commit -> the versions given that commit, while its pairs wait
+        self.waiting = {}  # commit -> NiCad's clone pairs, until they can be written
+        self.density = Density(functions)
+
+    def index(self, number: int, lineage) -> None:
+        """Index a lineage by its last version, instead of by the one before."""
+        for place in self.last[number]:
+            self.places[place].discard(number)
+        self.last[number] = {(f.file, f.function_name) for f in lineage.versions[-1].cloneclass.fragments}
+        for place in self.last[number]:
+            self.places.setdefault(place, set()).add(number)
+
+    def start(self, lineages: list, clone_class, nr: int, commit: str) -> None:
+        lineage = omniccg.core.Lineage()
+        lineage.versions.append(omniccg.core.CloneVersion(clone_class, commit, nr))
+        lineages.append(lineage)
+        self.last.append(set())
+        self.index(len(lineages) - 1, lineage)
+        self.given.setdefault(commit, []).append(lineage.versions[0])
+
+    def __call__(self, ctx, nr: int, commit: str) -> None:
+        print(f"Extract Code Code Genealogy (CCG) - Hash Commit {commit}")
+        classes = omniccg.core.parseCloneClassFile(ctx, ctx.paths.clone_detector_xml)
+        parsed = list(classes)  # as OmniCCG parses them again for the density
+        lineages = ctx.state.p_lin_data
+        if len(self.last) != len(lineages):
+            raise RuntimeError("OmniCCG's lineages were changed outside Genealogy")
+        given = self.given.setdefault(commit, [])
+        if not lineages:
+            for clone_class in classes:
+                self.start(lineages, clone_class, nr, commit)
+        else:
+            for clone_class in classes:  # grows when a lineage gives its class back, as in OmniCCG
+                candidates = set().union(*(self.places.get((f.file, f.function_name), ()) for f in clone_class.fragments))
+                for number in sorted(candidates):
+                    lineage = lineages[number]
+                    if lineage.versions[-1].nr == nr:  # continued at this commit already
+                        if len(lineage.versions) < 2:
+                            continue
+                        double = check_double_match(lineage.versions[-2].cloneclass, lineage.versions[-1].cloneclass,
+                                                    clone_class)
+                        if double == 1:
+                            continue
+                        if double == 2:
+                            classes.append(lineage.versions[-1].cloneclass)
+                            lineage.versions.pop()
+                    last = lineage.versions[-1]
+                    evolution, change = pattern(last.cloneclass, clone_class)
+                    if evolution == change == last.evolution_pattern == last.change_pattern == "Same":
+                        last.nr, last.hash = nr, commit  # OmniCCG moves an unchanged version on
+                        given.append(last)
+                    else:
+                        lineage.versions.append(omniccg.core.CloneVersion(clone_class, commit, nr, evolution, change))
+                        given.append(lineage.versions[-1])
+                    self.index(number, lineage)
+                    break
+                else:
+                    self.start(lineages, clone_class, nr, commit)
+        self.density(ctx, nr, classes, parsed)
+        self.write_pairs(keep=commit)
+
+    def found(self, commit: str, pairs: list) -> None:
+        """NiCad's clone pairs at a commit, as (copies, line), a copy being its
+        file and code hash. The pattern detection looks up only the pairs of a
+        version's copies, at the commit ccg_data.xml gives that version. OmniCCG
+        moves an unchanged lineage's last version on to every commit where it
+        follows it again, but no version ever gets an earlier commit: so the
+        pairs wait until the genealogy of the next commit has been made."""
+        self.waiting[commit] = pairs
+
+    def write_pairs(self, keep: str = None) -> None:
+        """Write the pairs waiting, but those of commit `keep`: each that has a
+        copy in a version that still has its commit. Call it without `keep`
+        when OmniCCG is done."""
+        for commit in [c for c in self.waiting if c != keep]:
+            copies = {(self.relative(f.file), str(f.function_hash))
+                      for v in self.given.get(commit, ()) if v.hash == commit for f in v.cloneclass.fragments}
+            kept = [line for pair, line in self.waiting.pop(commit) if any(c in copies for c in pair)]
+            (self.folder / f"{commit}.tsv").write_text("".join(line + "\n" for line in kept), encoding="utf-8")
+        for commit in [c for c in self.given if c != keep and c not in self.waiting]:
+            del self.given[commit]
+
+    @classmethod
+    def relative(cls, file: str) -> str:
+        """A copy's file, relative to the repository, as the pattern detection reads it."""
+        match = cls.COPY.search(file)
+        return match.group(1) if match else file
+
+
+VERSION = re.compile(r'<version nr="(-?\d+)"')
+
+
+def last_versions_per_commit(out: Path) -> None:
+    """Write out/lineages.xml: OmniCCG's genealogy (ccg_data.xml) with only the
+    last version of each lineage per commit, line for line as OmniCCG wrote it.
+    The pattern detection uses no other (perCommit in Genealogy.rsc). OmniCCG
+    can give a lineage many versions per commit, when several classes match it
+    by file and method name: guava has 1.8 million versions in 4,086 commits,
+    1.9 GB, of which the pattern detection uses 7%."""
+    source, target = out / "ccg_data.xml", out / "lineages.xml"
+    if not source.exists():
+        return
+    writing = target.with_name("lineages.xml.writing")
+    with source.open(encoding="utf-8", errors="surrogateescape") as lines, \
+            writing.open("w", encoding="utf-8", errors="surrogateescape") as kept:
+        waiting, nr = [], None  # the last version read, until the next shows whether it is its commit's last
+        for line in lines:
+            if line.count("<version ") > 1:  # not OmniCCG's one element per line: leave it to ccg_data.xml
+                kept.close()
+                writing.unlink()
+                return
+            match = VERSION.search(line)
+            if match or line.strip() == "</lineage>":
+                if waiting and (match is None or match.group(1) != nr):
+                    kept.writelines(waiting)
+                waiting, nr = ([line], match.group(1)) if match else ([], None)
+                if match is None:
+                    kept.write(line)
+            elif waiting:
+                waiting.append(line)
+            else:
+                kept.write(line)
+    writing.replace(target)
+
+
+def shrink_pairs(out: Path) -> None:
+    """Keep in out/pairs/ only the pairs of the copies of the clone class versions
+    of that commit in out/lineages.xml (or else ccg_data.xml): those the pattern
+    detection looks up, and what clone_evo.py now writes anyway (a superset of
+    them). Results from before kept every clone pair of every commit: up to 81 GB
+    for one repository."""
+    genealogy = next((g for g in (out / "lineages.xml", out / "ccg_data.xml") if g.exists()), None)
+    if not (out / "pairs").is_dir() or genealogy is None:
+        return
+    copies = {}  # commit -> the copies of its versions, as (file, code hash)
+    for _, element in ET.iterparse(genealogy):
+        if element.tag == "version":
+            copies.setdefault(element.get("hash"), set()).update(
+                (Genealogy.relative(s.get("file")), s.get("hash")) for s in element.iter("source"))
+            element.clear()
+    for file in (out / "pairs").glob("*.tsv"):
+        wanted = copies.get(file.stem, set())
+        shrunk = file.with_suffix(".tsv.shrinking")
+        with file.open(encoding="utf-8", errors="surrogateescape") as lines, \
+                shrunk.open("w", encoding="utf-8", errors="surrogateescape") as kept:
+            for line in lines:
+                f = line.rstrip("\n").split("\t")
+                if len(f) > 7 and ((f[0], f[3]) in wanted or (f[4], f[7]) in wanted):
+                    kept.write(line)
+        shrunk.replace(file)
+
+
+class Density:
+    """OmniCCG's density of clones (RunDensityAnalysis), for ccg_metrics.xml,
+    with the same result: without parsing the clone classes again, and with
+    the methods and lines of a file counted once per content instead of
+    reading every file at every commit."""
+
+    def __init__(self, functions: Functions):
+        self.functions = functions
+        self.methods = Remembered(lambda file: omniccg.core.count_java_methods_in_file(file), functions)
+        self.lines = Remembered(count_lines, functions)
+
+    def __call__(self, ctx, nr: int, classes: list, parsed: list) -> None:
+        """classes: the commit's clone classes after the genealogy, which can add
+        some (OmniCCG's pcloneclasses); parsed: those parsed from NiCad's result."""
+        density = ctx.state.p_dens_data
+        if not os.path.exists(ctx.paths.clone_detector_xml) or not parsed:
+            density.append((nr, 0, 0))
+            return
+        methods = sum(self.methods(file) for file in {f.file for clone_class in parsed for f in clone_class.fragments})
+        try:
+            of_functions = 100 * (float(sum(len(clone_class.fragments) for clone_class in parsed)) / methods)
+        except Exception:
+            of_functions = 0.0
+        lines = self.total_lines(ctx.paths.prod_data_dir)
+        cloned = sum(clone_class.countLOC() for clone_class in classes)
+        density.append((nr, of_functions, 100 * (float(cloned) / lines) if lines else 0.0))
+
+    def total_lines(self, production: str) -> int:
+        """OmniCCG's _cloc_total_loc: by cloc if it is there, else the lines of every file."""
+        core = omniccg.core
+        if any(cloc and os.path.exists(str(cloc)) for cloc in
+               (os.path.join(Path(production).parents[2], "tools", "cloc", "cloc-1.72.pl"), core.which("cloc"))):
+            return core._cloc_total_loc(production)
+        return sum(self.lines(file) for file in self.functions.files)
+
+
+def count_lines(file) -> int:
+    """The lines of a file, as OmniCCG counts them without cloc."""
+    try:
+        with open(file, "r", encoding="utf-8", errors="ignore") as f:
+            return sum(1 for _ in f)
+    except Exception:
+        return 0
+
+
+class SourceCopy:
+    """OmniCCG's PrepareSourceCode, with the same result, copying only what git changed.
+
+    At every commit OmniCCG deletes its copy of the code and copies every
+    chosen file of the checkout again: the .java files without "test" in their
+    name. Here a file is copied again only if git changed it since the last
+    copy, and one no longer chosen is deleted. A symbolic link is copied every
+    time: git doesn't say when the file it points to changes.
+    """
+
+    def __init__(self):
+        self.commit = None  # the checkout's commit at the last copy
+        self.copied = set()  # the files copied, relative to the checkout
+        self.links = set()  # of those, the symbolic links
+
+    def __call__(self, ctx) -> bool:
+        core, p = omniccg.core, ctx.paths
+        print("Preparing source code")
+        root = os.path.abspath(p.repo_dir)
+        if not os.path.isdir(root):
+            core.printError(f"Repository directory not found: {root}")
+            return False
+        commit = git(root, "rev-parse", "HEAD").strip()
+        changed = self.changed(root, commit)
+        if changed is None:  # start afresh, as OmniCCG does every time
+            if os.path.exists(p.data_dir):
+                core.safe_rmtree(p.data_dir)
+            self.copied, self.links = set(), set()
+        for folder in (p.res_dir, p.clone_detector_dir, p.data_dir, p.prod_data_dir):
+            os.makedirs(folder, exist_ok=True)
+        production = Path(p.prod_data_dir)
+        chosen = {}  # as OmniCCG chooses, but without looking at every file and into .git
+        if not any(part == ".git" for part in Path(root).parts):
+            for folder, folders, files in os.walk(root):  # like rglob, not into links to folders
+                folders[:] = [f for f in folders if f != ".git"]
+                for name in files:
+                    lower = name.lower()
+                    if lower.endswith(".java") and "test" not in lower and os.path.isfile(src := os.path.join(folder, name)):
+                        chosen[src[len(root) + 1:]] = Path(src)
+        for gone in self.copied - chosen.keys():
+            remove(production / gone, production)
+        self.copied &= chosen.keys()
+        self.links &= chosen.keys()
+        found = False
+        for relative, src in chosen.items():
+            if relative in self.copied and relative not in changed and relative not in self.links:
+                found = True
+                continue
+            dst = production / relative
+            os.makedirs(dst.parent, exist_ok=True)
+            try:
+                if dst.is_dir() and not dst.is_symlink():  # a folder of that name before
+                    shutil.rmtree(dst)
+                shutil.copy2(src, dst)
+            except Exception:  # OmniCCG leaves out a file it can't copy
+                dst.unlink(missing_ok=True)
+                self.copied.discard(relative)
+                self.links.discard(relative)
+            else:
+                found = True
+                self.copied.add(relative)
+                (self.links.add if src.is_symlink() else self.links.discard)(relative)
+        self.commit = commit
+        print("Source code ready for clone analysis.\n")
+        return found
+
+    def changed(self, root: str, commit: str):
+        """The files git changed since the last copy, relative to the checkout,
+        or None if there was no copy yet or git can't tell."""
+        if self.commit is None:
+            return None
+        if commit == self.commit:
+            return set()
+        try:
+            names = subprocess.run(["git", "-C", root, "diff", "--name-only", "--no-renames", "-z", self.commit, commit],
+                                   check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        except subprocess.CalledProcessError:
+            return None
+        return {os.fsdecode(name) for name in names.split(b"\0") if name}
+
+
+def remove(file: Path, top: Path) -> None:
+    """Delete a file and the folders it leaves empty, up to top."""
+    if file.is_dir() and not file.is_symlink():
+        shutil.rmtree(file)
+    else:
+        file.unlink(missing_ok=True)
+    folder = file.parent
+    while folder != top and folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
+        folder = folder.parent
 
 
 def speed_up() -> None:
@@ -352,6 +874,7 @@ def speed_up() -> None:
             pass
 
     omniccg.core.time = NoSleep()
+    omniccg.core.PrepareSourceCode = SourceCopy()
 
     # OmniCCG rewrites all lineages to a file twice per commit, but uses only the
     # last result, which it writes right after the density file.
@@ -373,6 +896,26 @@ def accept_any_encoding() -> None:
         return open(file, mode, **options)
 
     omniccg.get_method_name.open = tolerant
+
+
+def survive_the_end() -> None:
+    """OmniCCG ends by parsing the whole genealogy twice more: for its metrics
+    report (ccg_metrics.xml), and to join both into one text that clone_evo
+    doesn't use. With a long history that runs out of memory (guava, 4,086
+    commits) and loses the genealogy itself. So the join is left out, and a
+    failed report leaves ccg_metrics.xml empty: the pattern detection doesn't
+    use it."""
+    report = omniccg.core.generate_detailed_report
+
+    def tolerant(xml_text, *args):
+        try:
+            return report(xml_text, *args)
+        except (MemoryError, ET.ParseError) as e:
+            print(f"OmniCCG's metrics report failed ({e}); ccg_metrics.xml is left empty.")
+            return "<metrics></metrics>"
+
+    omniccg.core.generate_detailed_report = tolerant
+    omniccg.core.build_genealogy_xml = lambda lineages_xml, metrics_xml: None
 
 
 def main() -> int:
@@ -411,20 +954,25 @@ def main() -> int:
     if args.main_line:
         main_line(args.until)
     limit_history(args.first, args.last)
-    detect_clones(out, args.rename)
+    genealogy = detect_clones(out, args.rename)
     speed_up()
     accept_any_encoding()
+    survive_the_end()
     for old in ("ccg_data.xml", "ccg_metrics.xml"):  # don't leave a previous run's result behind
         (out / old).unlink(missing_ok=True)
     source = str(clean_clone(repo))
     # OmniCCG requires git_repository even when it copies from local_path.
     _, lineages, metrics = execute_omniccg(
         {"git_repository": source, "local_path": source, "user_settings": user})
+    genealogy.write_pairs()  # the last commit's
     if lineages is None and metrics is None:
         print("OmniCCG found no clone genealogy.")
         return 0
     out.mkdir(parents=True, exist_ok=True)
     write_xml_result(lineages, metrics, str(out))
+    lineages = metrics = None  # gigabytes, for a long history
+    last_versions_per_commit(out)
+    shrink_pairs(out)  # only now is it known which versions the pattern detection uses
     print(f"Done: results in {out}")
     return 0
 

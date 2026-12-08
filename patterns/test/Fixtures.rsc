@@ -27,6 +27,40 @@ Detected only(Lineage l, set[tuple[str, str]] files)
 map[Fragment, map[Fragment, int]] apart(str a, str b)
     = clones({<<"d/A", a>, <"d/Z", "z">>, <<"d/B", b>, <"d/Z", "z">>});
 
+// The readers of pairs/ as they were, keeping every pair: the ones that keep
+// only the pairs that are looked up must agree with them.
+Detected readAllPairs(loc folder, set[str] commits) {
+    Detected detected = ();
+    for (commit <- commits, exists(folder + "<commit>.tsv")) {
+        map[Fragment, map[Fragment, int]] clones = ();
+        for (line <- readFileLines(folder + "<commit>.tsv"), line != "") {
+            f = split("\t", line);
+            Fragment a = <f[0], f[3]>;
+            Fragment b = <f[4], f[7]>;
+            clones[a] = (clones[a] ? ()) + (b : toInt(f[8]));
+            clones[b] = (clones[b] ? ()) + (a : toInt(f[8]));
+        }
+        detected[commit] = clones;
+    }
+    return detected;
+}
+
+Positions readAllPositions(loc folder, set[str] commits) {
+    Positions positions = ();
+    for (commit <- commits, exists(folder + "<commit>.tsv")) {
+        map[Fragment, set[tuple[int, int]]] here = ();
+        for (line <- readFileLines(folder + "<commit>.tsv"), line != "") {
+            f = split("\t", line);
+            for (k <- [0, 4]) {
+                Fragment fr = <f[k], f[k + 3]>;
+                here[fr] = (here[fr] ? {}) + {<toInt(f[k + 1]), toInt(f[k + 2])>};
+            }
+        }
+        positions[commit] = here;
+    }
+    return positions;
+}
+
 // In these tests a copy's "hash" is its code: its tokens are its words.
 list[str] words(str code) = [w | w <- split(" ", code), w != ""];
 map[tuple[str, str], list[str]] tokensOf(Lineage l) = (<c.file, c.hash> : words(c.hash) | x <- l, c <- x.copies);

@@ -3,6 +3,7 @@
 # Needs python3, gcc, make, unzip, curl, Java and OpenTxl 11 (txl) installed first.
 set -euo pipefail
 cd "$(dirname "$0")"
+command -v txl > /dev/null || { echo "install.sh: txl not found. Install OpenTxl 11 first (see README)." >&2; exit 1; }
 
 # OmniCCG, from vendor/OmniCCG-main.zip or else from Zenodo
 if [ ! -d vendor/OmniCCG-main ]; then
@@ -12,7 +13,10 @@ if [ ! -d vendor/OmniCCG-main ]; then
     unzip -q vendor/OmniCCG-main.zip -d vendor
 fi
 python3 -m venv .venv
-.venv/bin/pip install --quiet --disable-pip-version-check -e vendor/OmniCCG-main/OmniCCG-CLI
+# Installed once, editable. Installing again would scan OmniCCG's workspaces of
+# running or interrupted analyses (src/omniccg/cloned_repositories/) and fail.
+.venv/bin/python -c 'import omniccg' 2> /dev/null ||
+    .venv/bin/pip install --quiet --disable-pip-version-check -e vendor/OmniCCG-main/OmniCCG-CLI
 .venv/bin/pip install --quiet --disable-pip-version-check matplotlib  # for experiments/rq1.py
 
 # Rascal, for the pattern detection in patterns/
@@ -26,6 +30,7 @@ grep -q std=gnu17 tools/Makefile || sed -i 's/gcc /gcc -std=gnu17 /' tools/Makef
 for f in tools/*.x txl/*.x; do [ -x "$f" ] || rm -f "$f"; done  # stale prebuilt binaries would skip the build
 make -s -C tools
 make -s -k -C txl > /dev/null 2>&1 || true  # 3. only the non-Java plugins fail; we need the Java ones
+[ -x txl/java-extract-functions.x ] || { echo "install.sh: NiCad's Java TXL programs did not build. Is OpenTxl 11 installed?" >&2; exit 1; }
 sed -i '/requires FreeTXL/,/exit 99/ s/^\([[:space:]]*\)exit 99/\1: # exit 99/' scripts/NiCadPair scripts/NiCadCross  # 4. accept OpenTxl 11
 
 echo "Done. Run: ./run.sh <repo-dir>"

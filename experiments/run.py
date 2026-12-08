@@ -6,6 +6,8 @@
     .venv/bin/python experiments/run.py --first 1   only the first 1 of each stratum
     .venv/bin/python experiments/run.py --only owner/name ...
     .venv/bin/python experiments/run.py --part 1/2  half of the sample, for one of two machines
+    .venv/bin/python experiments/run.py --retry     also those that failed before, e.g. with more --memory;
+                                                    if only the pattern detection failed, only it is run again
 
 Analyses every main-line commit before 2020 that changes Java code. Results go to
 experiments/data/results/<owner>__<name>/; experiments/runs.csv says what happened
@@ -27,7 +29,7 @@ import signal
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -123,40 +125,89 @@ def java_heap(gigabytes) -> str:
     return f"-Xmx{megabytes // 1024}g" if megabytes % 1024 == 0 else f"-Xmx{megabytes}m"
 
 
-def outcome(code, failure) -> str:
-    """A job's status from its exit code: killed by the memory limit, too slow, or `failure`."""
+def outcome(code, failure, log: Path = None) -> str:
+    """A job's status from its exit code: killed by the memory limit, too slow, or
+    `failure`. Java that runs out of its heap exits normally with an error, so
+    for it the end of its log says."""
     if code in (-9, 137):
         return "out_of_memory"
-    return "timeout" if code == "timeout" else failure
+    if code == "timeout":
+        return "timeout"
+    if log and "java.lang.OutOfMemoryError" in tail(log):
+        return "out_of_memory"
+    return failure
 
 
-def analyse(plan, hours, memory, max_commits) -> dict:
+def tail(file: Path, size=1_000_000) -> str:
+    """The end of a file, which may be too large to read whole."""
+    if not file.exists():
+        return ""
+    with file.open("rb") as f:
+        f.seek(max(file.stat().st_size - size, 0))
+        return f.read().decode(errors="replace")
+
+
+def lines(file: Path) -> int:
+    return len(file.read_text(errors="replace").splitlines()) if file.exists() else 0
+
+
+def omniccg_status(code, out: Path):
+    """The status after OmniCCG, or None if the pattern detection should follow.
+    A run in which NiCad failed at every commit found no clones because nothing
+    was analysed (such as without TXL): that is a failure, not "no_clones"."""
+    if code != 0:
+        return outcome(code, "failed")
+    analysed = max(lines(out / "commits.tsv") - 1, 0)
+    if analysed and lines(out / "skipped.txt") >= analysed:
+        return "all_commits_skipped"
+    if not (out / "ccg_data.xml").exists():
+        return "no_clones"
+    return None
+
+
+def patterns_only(repo) -> bool:
+    """Whether only the pattern detection failed before, so that OmniCCG's saved
+    genealogy can be used again instead of analysing the history again."""
+    run = finished(repo)
+    return bool(run) and run["status"].startswith("patterns_") and (DATA / "results" / folder(repo) / "ccg_data.xml").exists()
+
+
+def analyse(plan, hours, memory, max_commits, only_patterns=False) -> dict:
     name = folder(plan["repo"])
     out = DATA / "results" / name
-    shutil.rmtree(out, ignore_errors=True)
-    out.mkdir(parents=True)
-    run = dict(plan)
     workspace = Path(clone_evo.omniccg.core.__file__).parent / "cloned_repositories" / name
-    with (out / "log.txt").open("w") as log:
-        code, run["omniccg_seconds"] = limited(memory_limited(
-            [sys.executable, "-u", str(ROOT / "clone_evo.py"), str(DATA / "repos" / name), "--out", str(out),
-             "--main-line", "--until", UNTIL, "--rename", "blind", "--last", str(max_commits)], memory),
-            hours * 3600, log, env=GIT_ENV)
-        if code != 0:
-            run["status"] = outcome(code, "failed")
-        elif not (out / "ccg_data.xml").exists():
-            run["status"] = "no_clones"
+    if only_patterns:
+        before = finished(plan["repo"])
+        run = {**plan, "omniccg_seconds": before.get("omniccg_seconds")}
+    else:
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir(parents=True)
+        run = dict(plan)
+    with (out / "log.txt").open("a" if only_patterns else "w") as log:
+        if only_patterns:
+            code, status = 0, None
+            print(f"\n=== pattern detection again, with {memory or 'unlimited'} GB", file=log, flush=True)
+            # Results from before kept every version and every clone pair, too much to read
+            clone_evo.last_versions_per_commit(out)
+            clone_evo.shrink_pairs(out)
+        else:
+            code, run["omniccg_seconds"] = limited(memory_limited(
+                [sys.executable, "-u", str(ROOT / "clone_evo.py"), str(DATA / "repos" / name), "--out", str(out),
+                 "--main-line", "--until", UNTIL, "--rename", "blind", "--last", str(max_commits)], memory),
+                hours * 3600, log, env=GIT_ENV)
+            status = omniccg_status(code, out)
+        if status:
+            run["status"] = status
         else:
             log.flush()
             code, run["patterns_seconds"] = limited(memory_limited(
                 ["java", java_heap(memory or 4), "-jar", str(ROOT / "rascal-shell-stable.jar"), "Patterns", str(out)], memory),
                 PATTERN_TIMEOUT, log, cwd=ROOT / "patterns")
             ok = code == 0 and (out / "pairs.csv").exists() and (out / "patterns.html").exists()
-            run["status"] = "done" if ok else "patterns_" + outcome(code, "failed")
-    skipped = out / "skipped.txt"
-    run["skipped_commits"] = len(skipped.read_text().splitlines()) if skipped.exists() else 0
+            run["status"] = "done" if ok else "patterns_" + outcome(code, "failed", out / "log.txt")
+    run["skipped_commits"] = lines(out / "skipped.txt")
     if run["status"] not in ("done", "no_clones"):
-        run["detail"] = " ".join((out / "log.txt").read_text(errors="replace").split())[-200:]
+        run["detail"] = " ".join(tail(out / "log.txt").split())[-200:]
     shutil.rmtree(workspace, ignore_errors=True)
     (out / "run.json").write_text(json.dumps(run))
     return run
@@ -165,6 +216,11 @@ def analyse(plan, hours, memory, max_commits) -> dict:
 def finished(repo):
     file = DATA / "results" / folder(repo) / "run.json"
     return json.loads(file.read_text()) if file.exists() else None
+
+
+def failed_before(repo) -> bool:
+    run = finished(repo)
+    return bool(run) and run["status"] not in ("done", "no_clones")
 
 
 def choose(rows, first, pool) -> tuple:
@@ -228,6 +284,8 @@ def main() -> int:
     parser.add_argument("--only", nargs="+", metavar="OWNER/NAME", help="only these, of the sample's selection or reserves")
     parser.add_argument("--part", metavar="K/N", help="only part K of N of the sample, to split it over N machines")
     parser.add_argument("--again", action="store_true", help="also run finished repositories again")
+    parser.add_argument("--retry", action="store_true",
+                        help="also run again the repositories that failed (not done and not no_clones)")
     args = parser.parse_args()
 
     with (HERE / "sample.csv").open(newline="") as f:
@@ -249,7 +307,7 @@ def main() -> int:
         return 0
 
     runs = {p["repo"]: finished(p["repo"]) or {**p, "status": "not_run"} for p in chosen}
-    todo = [p for p in chosen if args.again or not finished(p["repo"])]
+    todo = [p for p in chosen if args.again or not finished(p["repo"]) or args.retry and failed_before(p["repo"])]
     # The longest first, so that the last one doesn't run alone for hours.
     todo.sort(key=lambda p: -p["commits"] * p["java_files"])
     if args.only and (HERE / "runs.csv").exists():  # keep the other repositories' rows
@@ -257,18 +315,31 @@ def main() -> int:
             runs = {**{r["repo"]: r for r in csv.DictReader(f)}, **runs}
     runs.update({p["repo"]: p for p in replaced + failed})
     write_runs(runs.values())
-    with ThreadPoolExecutor(args.jobs) as pool:
-        def one(plan):
-            try:
-                run = analyse(plan, args.hours, args.memory, args.max_commits)
-            except Exception as e:  # one repository must not stop the others
-                run = {**plan, "status": "failed", "detail": repr(e)[:200]}
-            print(f"{time.strftime('%H:%M')} {run['repo']}: {run['status']} ({run.get('omniccg_seconds', '?')} s)", flush=True)
-            return run
-        for run in pool.map(one, todo):
-            runs[run["repo"]] = run
-            write_runs(runs.values())
+
+    def one(plan):
+        try:
+            run = analyse(plan, args.hours, args.memory, args.max_commits,
+                          only_patterns=args.retry and not args.again and patterns_only(plan["repo"]))
+        except Exception as e:  # one repository must not stop the others
+            run = {**plan, "status": "failed", "detail": repr(e)[:200]}
+        print(f"{time.strftime('%H:%M')} {run['repo']}: {run['status']} ({run.get('omniccg_seconds', '?')} s)", flush=True)
+        return run
+
+    def record(run):
+        runs[run["repo"]] = run
+        write_runs(runs.values())
+    run_in_parallel(todo, args.jobs, one, record)
     return 0
+
+
+def run_in_parallel(plans, jobs: int, work, done) -> None:
+    """work(plan) for every plan, `jobs` at a time: a slot that frees up takes the
+    next plan at once. done(result) is called in this thread as each one ends.
+    (Executor.map would hand them over in the order they started, so a short
+    repository would wait for the longest ones started before it.)"""
+    with ThreadPoolExecutor(jobs) as pool:
+        for future in as_completed([pool.submit(work, plan) for plan in plans]):
+            done(future.result())
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ This sets up everything else inside this folder. It's safe to run again.
 - Downloads OmniCCG from Zenodo into `vendor/`. If you already have `OmniCCG-main.zip`, put it in `vendor/` first and it's used instead.
 - Installs OmniCCG into a Python virtual environment, `.venv/`.
 - Downloads `rascal-shell-stable.jar`.
-- Builds OmniCCG's NiCad 6.2, with four small fixes so that it builds with GCC 15 and runs with OpenTxl 11.
+- Builds OmniCCG's NiCad 6.2, with four small fixes so that it builds with GCC 15 and runs with OpenTxl 11. It stops with an error if `txl` is missing or NiCad's Java programs didn't build: without them NiCad fails at every commit, and every repository looks as if it had no clones.
 
 ## Run
 
@@ -57,6 +57,15 @@ By default, every commit is analysed. The first one takes longest; after that, o
 
 Use `--main-line` for studies: otherwise OmniCCG lists the commits of all branches by date, so switching between parallel branches looks like code changing.
 
+### What `clone_evo.py` changes in OmniCCG
+
+The result is OmniCCG's, but some of its steps cost too much on large projects, so `clone_evo.py` replaces them with ones that give the same result: tests compare them with OmniCCG's own on random histories, and whole runs give byte-identical `ccg_data.xml`, `ccg_metrics.xml`, `code.tsv` and `commits.tsv`.
+
+- NiCad runs once per file content, not on every file at every commit, and its programs all get the stack NiCad's scripts give them (`ulimit -s hard`).
+- OmniCCG continues each clone class in the first lineage whose last version has a copy in the same file and method. It compared every class with every lineage, copy by copy: minutes per commit with hundreds of thousands of clone pairs. The lineages are indexed by file and method instead, and tried in the same order.
+- A copy's method name and code, and the clone density in `ccg_metrics.xml`, are computed once per file content. OmniCCG computed them for every copy at every commit, from the whole file.
+- OmniCCG copied all of the code at every commit; only the files git changed are copied again.
+
 `--fixed-leaps`, `--from-commit` and `--main-line` choose the commits first, then `--first` or `--last` keeps part of that choice. For example, `--fixed-leaps 10 --last 50` gives the newest 50 of every 10th commit.
 
 ### Identifier renaming
@@ -70,8 +79,9 @@ They go to `<repo-dir>/clone-results/`, or to `--out DIR`:
 | File | Contents |
 |---|---|
 | `ccg_data.xml` | OmniCCG's clone genealogy, which the patterns are detected from |
-| `ccg_metrics.xml` | OmniCCG's metrics, such as clone density and how many lineages are still alive |
-| `pairs/<commit>.tsv` | NiCad's clone pairs at each analysed commit: both copies' file, start and end line and code hash, and their similarity in percent |
+| `lineages.xml` | the same with only each lineage's last version per commit, which is all the pattern detection uses (OmniCCG can record many versions of a lineage per commit: 93% of guava's) |
+| `ccg_metrics.xml` | OmniCCG's metrics, such as clone density and how many lineages are still alive. Empty if OmniCCG ran out of memory computing them, which can happen with long histories; nothing else uses them |
+| `pairs/<commit>.tsv` | NiCad's clone pairs at each analysed commit that have a copy in a clone class version of that commit in `ccg_data.xml`, the only ones the pattern detection looks up: both copies' file, start and end line and code hash, and their similarity in percent |
 | `code.tsv` | each copy once per file and code hash: its Java tokens (without comments and whitespace) and its code |
 | `commits.tsv` | the analysed commits: number (as in `ccg_data.xml`), commit, date, how many Java files it had and changed since the previous analysed commit (0 for the first) |
 | `skipped.txt` | the commits NiCad failed on, if any; they don't count for any pair |
@@ -118,7 +128,7 @@ One edit is **carried** by another if the other gained at least half of the toke
 
 ### Why pairs
 
-NiCad first finds **clone pairs**, then joins overlapping pairs into classes. If A–B and B–C are clone pairs, A, B and C form one class, even when A and C differ by more than NiCad's threshold. So the patterns are detected per pair: two copies of a lineage, over the commits where both can be followed. OmniCCG keeps only the classes, so `clone_evo.py` saves NiCad's pairs of every commit in `pairs/`. A pair is analysed if NiCad reported it at least once, and at each commit it is known whether NiCad reported it then.
+NiCad first finds **clone pairs**, then joins overlapping pairs into classes. If A–B and B–C are clone pairs, A, B and C form one class, even when A and C differ by more than NiCad's threshold. So the patterns are detected per pair: two copies of a lineage, over the commits where both can be followed. OmniCCG keeps only the classes, so `clone_evo.py` saves NiCad's pairs in `pairs/`: at each commit, those of the copies of the class versions that `ccg_data.xml` gives that commit. Those are all a pair's history needs, while all of NiCad's pairs can be hundreds of thousands per commit (eclipselink), tens of gigabytes per repository. A pair is analysed if NiCad reported it at least once, and at each commit it is known whether NiCad reported it then.
 
 Between two commits, a pair changed **together** (both copies), **separately** (one copy: an inconsistent change, counted only while the two were a clone pair before it), or not at all.
 
@@ -193,11 +203,11 @@ python3 experiments/sample.py               # draw 100 repositories (34/33/33 pe
 .venv/bin/python experiments/rq1.py         # RQ1: tables and figures in experiments/rq1/
 ```
 
-`run.py` analyses several repositories at once, one process each (`--jobs N`, default 6); one repository's commits are analysed one after another, on one core. Each repository gets at most `--memory GB` (default 12, without swap; the pattern detection of a medium project, such as error-prone, peaked at 7.2 GB): a job that needs more is stopped and recorded as `out_of_memory`, instead of slowing down the machine. This uses systemd (`systemd-run --user`); without it, there is no limit, and on a cluster the scheduler's limit applies. Java gets three quarters of it. `--max-commits N` (default 3,000) analyses at most the newest N main-line commits before 2020 of a repository.
+`run.py` analyses several repositories at once, one process each (`--jobs N`, default 6), the largest first; as soon as one ends, the next starts. One repository's commits are analysed one after another, on one core. Each repository gets at most `--memory GB` (default 12, without swap; the pattern detection of a medium project, such as error-prone, peaked at 7.2 GB): a job that needs more is stopped and recorded as `out_of_memory`, instead of slowing down the machine. This uses systemd (`systemd-run --user`); without it, there is no limit, and on a cluster the scheduler's limit applies. Java gets three quarters of it. `--max-commits N` (default 3,000) analyses at most the newest N main-line commits before 2020 of a repository.
 
 `--part K/N` splits the sample over N machines: each takes the repositories at positions K, K + N, ... of every stratum, reserves included, so a repository that is replaced is replaced from the same part. Each machine writes its own `runs.csv`; combine them afterwards.
 
-`runs.csv` records what happened to each repository and the commit it was cloned at. Clones and results are in `experiments/data/`, which isn't in Git.
+`runs.csv` records what happened to each repository and the commit it was cloned at, as soon as it ends: `done`, `no_clones`, `out_of_memory`, `timeout`, `failed`, `all_commits_skipped` (NiCad failed at every commit, so nothing was analysed), or one of the last three with `patterns_` in front if the pattern detection had the problem. A finished repository isn't run again, whatever its status; `--retry` also runs those that didn't end as `done` or `no_clones` again, for example with more `--memory` and fewer `--jobs`. If only the pattern detection failed, only it runs again, on the saved `ccg_data.xml`; results from before `pairs/` kept only the pairs looked up are shrunk to those first, with the same patterns. Clones and results are in `experiments/data/`, which isn't in Git.
 
 ## Limitations
 

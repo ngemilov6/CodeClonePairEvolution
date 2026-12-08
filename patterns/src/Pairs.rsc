@@ -23,21 +23,35 @@ alias Detected = map[str, map[Fragment, map[Fragment, int]]];
 
 Fragment fragment(Copy c) = <c.file, c.hash>;
 
-// The commits at which a clone class has a version: NiCad's pairs of the other
-// commits are not needed.
-set[str] commits(list[Lineage] lineages) = {v.commit | l <- lineages, v <- l};
+// Per commit, the copies of the clone class versions with that commit: of
+// NiCad's pairs, only those of these copies are looked up (pairHistories looks
+// at the pairs of a version's copies at the version's commit). A commit can
+// have hundreds of thousands of pairs, so the others are not kept.
+map[str, set[Fragment]] versionCopies(list[Lineage] lineages) {
+    map[str, set[Fragment]] copies = ();
+    for (l <- lineages, v <- l)
+        copies[v.commit] = (copies[v.commit] ? {}) + {fragment(c) | c <- v.copies};
+    return copies;
+}
 
-// The pairs/ folder that clone_evo.py writes: one <commit>.tsv per analysed commit.
-Detected readPairs(loc folder, set[str] commits) {
+// The pairs/ folder that clone_evo.py writes: one <commit>.tsv per analysed
+// commit. Of the wanted copies of a commit: their clones among the wanted
+// copies, and so which have clones at all.
+Detected readPairs(loc folder, map[str, set[Fragment]] wanted) {
     Detected detected = ();
-    for (commit <- commits, exists(folder + "<commit>.tsv")) {
+    for (commit <- wanted, exists(folder + "<commit>.tsv")) {
+        set[Fragment] want = wanted[commit];
         map[Fragment, map[Fragment, int]] clones = ();
         for (line <- readFileLines(folder + "<commit>.tsv"), line != "") {
             f = split("\t", line);
             Fragment a = <f[0], f[3]>;
             Fragment b = <f[4], f[7]>;
-            clones[a] = (clones[a] ? ()) + (b : toInt(f[8]));
-            clones[b] = (clones[b] ? ()) + (a : toInt(f[8]));
+            bool wantA = a in want;
+            bool wantB = b in want;
+            if (wantA)
+                clones[a] = (clones[a] ? ()) + (wantB ? (b : toInt(f[8])) : ());
+            if (wantB)
+                clones[b] = (clones[b] ? ()) + (wantA ? (a : toInt(f[8])) : ());
         }
         detected[commit] = clones;
     }
@@ -48,13 +62,15 @@ Detected readPairs(loc folder, set[str] commits) {
 // has identical copies).
 alias Positions = map[str, map[Fragment, set[tuple[int, int]]]];
 
-Positions readPositions(loc folder, set[str] commits) {
+// The places of the wanted copies, per commit.
+Positions readPositions(loc folder, map[str, set[Fragment]] wanted) {
     Positions positions = ();
-    for (commit <- commits, exists(folder + "<commit>.tsv")) {
+    for (commit <- wanted, exists(folder + "<commit>.tsv")) {
+        set[Fragment] want = wanted[commit];
         map[Fragment, set[tuple[int, int]]] here = ();
         for (line <- readFileLines(folder + "<commit>.tsv"), line != "") {
             f = split("\t", line);
-            for (k <- [0, 4]) {
+            for (k <- [0, 4], <f[k], f[k + 3]> in want) {
                 Fragment fr = <f[k], f[k + 3]>;
                 here[fr] = (here[fr] ? {}) + {<toInt(f[k + 1]), toInt(f[k + 2])>};
             }
@@ -62,6 +78,14 @@ Positions readPositions(loc folder, set[str] commits) {
         positions[commit] = here;
     }
     return positions;
+}
+
+// The copies of the pairs' versions, per commit: those whose places the report shows.
+map[str, set[Fragment]] pairCopies(list[PairHistory] histories) {
+    map[str, set[Fragment]] copies = ();
+    for (h <- histories, pv <- h.versions)
+        copies[pv.version.commit] = (copies[pv.version.commit] ? {}) + {fragment(pv.a), fragment(pv.b)};
+    return copies;
 }
 
 // The copy with NiCad's lines at this commit, where they are known for certain:
