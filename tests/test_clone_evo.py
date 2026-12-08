@@ -141,6 +141,21 @@ class MainLineCommits(unittest.TestCase):
                         for line in clone_evo.main_line_commits(d, None)]
         self.assertEqual(subjects, ["testng", "code again", "code"])
 
+    def test_a_commit_that_moves_code_out_of_the_analysis_counts(self):
+        """It removes analysed code, also when git would pair the two paths as a rename."""
+        with tempfile.TemporaryDirectory() as d:
+            git = git_repo(d)
+            body = "class A {\n" + "".join(f"  int f{i}() {{ return {i}; }}\n" for i in range(20)) + "}\n"
+            commit(git, d, {"src/A.java": body, "src/B.java": body.replace("class A", "class B")}, "code")
+            (Path(d) / "src" / "test").mkdir()
+            git("mv", "src/A.java", "src/test/A.java")
+            git("commit", "-q", "-m", "into the tests")
+            git("mv", "src/B.java", "src/B.kt")
+            git("commit", "-q", "-m", "to Kotlin")
+            subjects = [git("log", "-1", "--format=%s", line.split()[0]).strip()
+                        for line in clone_evo.main_line_commits(d, None)]
+        self.assertEqual(subjects, ["to Kotlin", "into the tests", "code"])
+
 
 class Tokens(unittest.TestCase):
     def test_comments_and_whitespace_are_left_out(self):

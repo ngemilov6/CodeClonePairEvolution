@@ -152,8 +152,10 @@ def main_line_commits(where, until) -> list:
         if not rev:
             return []
     # Each commit as \x01<hash> <date>, then the files it changes; all ended by NUL.
+    # A moved file under both its paths: moving a file out of the analysis changes it.
     commits, current, changes_code = [], None, False
-    for field in git(where, "log", "--first-parent", "-m", "--format=%x01%h %cs", "--name-only", "-z", rev).split("\0"):
+    log = git(where, "log", "--first-parent", "-m", "--format=%x01%h %cs", "--name-only", "--no-renames", "-z", rev)
+    for field in log.split("\0"):
         if field.startswith("\x01"):
             if changes_code:
                 commits.append(current)
