@@ -85,6 +85,63 @@ class Sample(unittest.TestCase):
         self.assertEqual(sample.draw(self.repos()), sample.draw(self.repos()))
 
 
+class AnalysedFiles(unittest.TestCase):
+    """Only .java files of the code itself: not test code, not generated code."""
+
+    def test_which_files(self):
+        for path, expected in (("src/main/java/a/A.java", True),
+                               ("A.JAVA", True),
+                               ("src/main/java/a/ATest.java", False),  # "test" in its name, as before
+                               ("src/test/java/a/Helper.java", False),
+                               ("foundation/eclipselink.core.test/src/a/Model.java", False),
+                               ("bundles/org.x.tests/src/A.java", False),
+                               ("integration-tests/A.java", False),
+                               ("src/testFixtures/java/A.java", False),
+                               ("app/src/androidTest/java/A.java", False),
+                               ("processor/src/test/fixtures/expected/A.java", False),
+                               ("plugins/x.ui/src-gen/a/A.java", False),
+                               ("xtend-gen/A.java", False),
+                               ("src/gen/A.java", False),
+                               ("target/generated-sources/A.java", False),
+                               ("src/main/java/org/testng/A.java", True),
+                               ("src/main/java/org/testcontainers/A.java", True),
+                               ("src/main/java/a/attestation/A.java", True),
+                               ("src/main/java/a/codegen/A.java", True),
+                               ("src/main/java/a/A.kt", False)):
+            self.assertEqual(clone_evo.analysed(path), expected, path)
+
+
+def git_repo(d):
+    """A function running git in a new repository at d, as a user named t."""
+    def git(*args, **options):
+        return subprocess.run(["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              check=True, capture_output=True, text=True, **options).stdout
+    git("init", "-q")
+    return git
+
+
+def commit(git, repo, files: dict, message, when="2019-06-01T12:00:00"):
+    for path, text in files.items():
+        (Path(repo) / path).parent.mkdir(parents=True, exist_ok=True)
+        (Path(repo) / path).write_text(text)
+    git("add", "-A")
+    git("commit", "-q", "-m", message, env={**os.environ, "GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when})
+
+
+class MainLineCommits(unittest.TestCase):
+    def test_commits_that_change_only_test_or_generated_code_are_left_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            git = git_repo(d)
+            commit(git, d, {"src/A.java": "class A {}"}, "code")
+            commit(git, d, {"src/test/Helper.java": "class H {}"}, "test")
+            commit(git, d, {"x/src-gen/G.java": "class G {}"}, "generated")
+            commit(git, d, {"src/A.java": "class A { int x; }"}, "code again")
+            commit(git, d, {"src/org/testng/T.java": "class T {}"}, "testng")
+            subjects = [git("log", "-1", "--format=%s", line.split()[0]).strip()
+                        for line in clone_evo.main_line_commits(d, None)]
+        self.assertEqual(subjects, ["testng", "code again", "code"])
+
+
 class Tokens(unittest.TestCase):
     def test_comments_and_whitespace_are_left_out(self):
         self.assertEqual(clone_evo.tokens('int a = 1; // x\n/* y */ s = "a // b";'),
@@ -254,8 +311,8 @@ class Experiment(unittest.TestCase):
         self.assertEqual((rows["a/1"]["sample"], rows["a/1"]["stopped"], rows["a/1"]["analysed_commits"]), ("yes", "patterns_memory", "5"))
 
     def test_a_restart_runs_nothing_finished_again(self):
-        self.before = {"a/1": {"repo": "a/1", "status": "done", "analysed_commits": 10},
-                       "a/2": {"repo": "a/2", "status": "done", "analysed_commits": 10}}
+        self.before = {"a/1": {"repo": "a/1", "status": "done", "analysed_commits": 10, "rule": clone_evo.RULE},
+                       "a/2": {"repo": "a/2", "status": "done", "analysed_commits": 10, "rule": clone_evo.RULE}}
         calls = []
 
         def analyse(plan, *args, **options):
@@ -318,7 +375,7 @@ class Analyse(unittest.TestCase):
             self.assertIn("--first", commands[0])
             self.assertEqual(commands[0][commands[0].index("--first") + 1], "5")
             self.assertEqual(commands[0][commands[0].index("--stop-at-memory") + 1], "6")  # 75% of 8 GB
-            self.assertTrue((Path(d) / "results" / "a__b" / "run.json").exists())
+            self.assertEqual(json.loads((Path(d) / "results" / "a__b" / "run.json").read_text())["rule"], clone_evo.RULE)
 
     def test_a_job_stopped_by_the_run_leaves_no_result(self):
         with tempfile.TemporaryDirectory() as d:
@@ -552,10 +609,10 @@ class RetryPatterns(unittest.TestCase):
             (out / "ccg_data.xml").write_text("<lineages></lineages>")
             for status, again in (("patterns_out_of_memory", True), ("patterns_failed", True),
                                   ("out_of_memory", False), ("done", False)):
-                (out / "run.json").write_text(run.json.dumps({"status": status}))
+                (out / "run.json").write_text(run.json.dumps({"status": status, "rule": clone_evo.RULE}))
                 self.assertEqual(run.patterns_only("a/b"), again, status)
             (out / "ccg_data.xml").unlink()
-            (out / "run.json").write_text(run.json.dumps({"status": "patterns_failed"}))
+            (out / "run.json").write_text(run.json.dumps({"status": "patterns_failed", "rule": clone_evo.RULE}))
             self.assertFalse(run.patterns_only("a/b"))
 
     def test_patterns_again_keep_the_genealogy_and_the_log(self):
@@ -565,7 +622,7 @@ class RetryPatterns(unittest.TestCase):
             (out / "pairs" / "c1.tsv").write_text("A.java\t1\t5\t1\tB.java\t1\t5\t2\t90\n")  # of no version: not looked up
             (out / "ccg_data.xml").write_text("<lineages></lineages>")
             (out / "log.txt").write_text("OmniCCG's log\n")
-            (out / "run.json").write_text(run.json.dumps({"status": "patterns_failed", "omniccg_seconds": 99}))
+            (out / "run.json").write_text(run.json.dumps({"status": "patterns_failed", "omniccg_seconds": 99, "rule": clone_evo.RULE}))
 
             def patterns(command, seconds, log, **options):
                 (out / "pairs.csv").write_text("x")
@@ -993,6 +1050,60 @@ class SourceCopyAsOmniCCG(unittest.TestCase):
                 with mock.patch("builtins.print"):
                     self.assertEqual(copy(ours), core.PrepareSourceCode(theirs), c)
                 self.assertEqual(self.tree(ours.paths.prod_data_dir), self.tree(theirs.paths.prod_data_dir), c)
+
+
+class SourceCopyLeavesOut(unittest.TestCase):
+    def test_test_and_generated_code_is_not_copied(self):
+        with tempfile.TemporaryDirectory() as d:
+            origin, checkout = Path(d) / "origin", Path(d) / "repo"
+            origin.mkdir()
+            git = git_repo(origin)
+            commit(git, origin, {"src/A.java": "class A {}", "src/test/B.java": "class B {}", "x/src-gen/G.java": "class G {}"}, "c")
+            subprocess.run(["git", "clone", "-q", str(origin), str(checkout)], check=True)
+            ctx = context(repo_dir=checkout, data_dir=Path(d) / "dataset", prod_data_dir=Path(d) / "dataset" / "production",
+                          res_dir=Path(d) / "final_result", clone_detector_dir=Path(d) / "aggregated_results")
+            with mock.patch("builtins.print"):
+                self.assertTrue(clone_evo.SourceCopy()(ctx))
+            copied = sorted(str(p.relative_to(ctx.paths.prod_data_dir)) for p in Path(ctx.paths.prod_data_dir).rglob("*.java"))
+        self.assertEqual(copied, ["src/A.java"])
+
+
+class Rule(unittest.TestCase):
+    """Results and plans made with another rule of which files are analysed are not used."""
+
+    def test_results_of_another_rule_are_not_reused(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(run, "DATA", Path(d)):
+            out = Path(d) / "results" / "a__b"
+            out.mkdir(parents=True)
+            (out / "run.json").write_text(json.dumps({"repo": "a/b", "status": "done"}))
+            self.assertIsNone(run.finished("a/b"))
+            (out / "run.json").write_text(json.dumps({"repo": "a/b", "status": "done", "rule": clone_evo.RULE}))
+            self.assertEqual(run.finished("a/b")["status"], "done")
+
+    def test_a_run_does_not_start_among_results_of_another_rule(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(run, "DATA", Path(d)):
+            (Path(d) / "results" / "a__b").mkdir(parents=True)
+            (Path(d) / "results" / "a__b" / "run.json").write_text(json.dumps({"repo": "a/b", "status": "done"}))
+            with self.assertRaises(SystemExit):
+                run.refuse_other_rules(again=False)
+            run.refuse_other_rules(again=True)  # --again analyses them again
+
+    def test_a_plan_of_another_rule_is_made_again_from_the_same_clone(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(run, "DATA", Path(d) / "data"):
+            origin = Path(d) / "origin.git"
+            origin.mkdir()
+            git = git_repo(origin)
+            commit(git, origin, {"src/A.java": "class A {}", "src/B.java": "class B {}", "src/test/C.java": "class C {}"}, "c")
+            row = {"repo": "a/b", "url": str(Path(d) / "origin"), "stratum": "s", "role": "selected"}
+            plan = run.clone(row)
+            self.assertEqual((plan["status"], plan["java_files"], plan["rule"]), ("planned", 2, clone_evo.RULE))
+            marker = Path(d) / "data" / "repos" / "a__b" / ".git" / "kept"
+            marker.write_text("this clone")
+            plan_file = Path(d) / "data" / "plans" / "a__b.json"
+            plan_file.write_text(json.dumps({**plan, "rule": 1, "java_files": 3}))
+            again = run.clone(row)
+            self.assertEqual((again["java_files"], again["rule"]), (2, clone_evo.RULE))
+            self.assertTrue(marker.exists())  # counted again from the same clone, not cloned again
 
 
 class PairsKept(unittest.TestCase):

@@ -31,8 +31,27 @@ import omniccg.get_method_name
 from omniccg.core import execute_omniccg
 
 
-# The files OmniCCG analyses: .java files without "test" in their name.
-JAVA_FILES = [":(icase)*.java", ":(exclude,icase,glob)**/*test*.java"]
+# Which files are analysed (analysed()): the version is kept with results, so
+# that results of another rule are never mixed with these. Rule 1, before:
+# .java files without "test" in their name.
+RULE = 2
+WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")  # the words of a name: src-gen, androidTest
+TEST_WORDS, GENERATED_WORDS = {"test", "tests", "testing"}, {"gen", "generated"}
+
+
+def excluded_folder(name: str) -> bool:
+    """A folder of test code (src/test, foo.tests, integration-tests, androidTest)
+    or of generated code (src-gen, xtend-gen, gen, generated-sources): it has one
+    of their words. Not org/testng, testcontainers or attestation."""
+    return bool({w.lower() for w in WORD.findall(name)} & (TEST_WORDS | GENERATED_WORDS))
+
+
+def analysed(path: str) -> bool:
+    """Whether a file, by its path in the repository, is analysed: a .java file
+    without "test" in its name (as OmniCCG chooses) in no folder of test or
+    generated code."""
+    *folders, name = path.split("/")
+    return name.lower().endswith(".java") and "test" not in name.lower() and not any(map(excluded_folder, folders))
 
 # Java tokens. Comments are matched so that they can be left out; a "//" inside
 # a string stays part of the string, because the string is matched first.
@@ -123,7 +142,8 @@ def main_line(until) -> None:
 
 
 def main_line_commits(where, until) -> list:
-    """The commits main_line analyses, newest first: "<short hash> <date>" each."""
+    """The commits main_line analyses, newest first: "<short hash> <date>" each:
+    the first-parent commits that change a file that is analysed (analysed())."""
     rev = "HEAD"
     if until:
         # The newest main-line commit before the date. From there back, the
@@ -131,7 +151,18 @@ def main_line_commits(where, until) -> list:
         rev = git(where, "rev-list", "--first-parent", "-1", f"--before={until}T00:00:00Z", "HEAD").strip()
         if not rev:
             return []
-    return git(where, "log", "--first-parent", "-m", "--format=%h %cs", rev, "--", *JAVA_FILES).splitlines()
+    # Each commit as \x01<hash> <date>, then the files it changes; all ended by NUL.
+    commits, current, changes_code = [], None, False
+    for field in git(where, "log", "--first-parent", "-m", "--format=%x01%h %cs", "--name-only", "-z", rev).split("\0"):
+        if field.startswith("\x01"):
+            if changes_code:
+                commits.append(current)
+            current, changes_code = field[1:], False
+        elif field.strip("\n") and analysed(field.lstrip("\n")):
+            changes_code = True
+    if changes_code:
+        commits.append(current)
+    return commits
 
 
 def git(where, *args) -> str:
@@ -835,13 +866,13 @@ class SourceCopy:
         for folder in (p.res_dir, p.clone_detector_dir, p.data_dir, p.prod_data_dir):
             os.makedirs(folder, exist_ok=True)
         production = Path(p.prod_data_dir)
-        chosen = {}  # as OmniCCG chooses, but without looking at every file and into .git
+        chosen = {}  # the files analysed (analysed()), without looking into .git and folders of test or generated code
         if not any(part == ".git" for part in Path(root).parts):
             for folder, folders, files in os.walk(root):  # like rglob, not into links to folders
-                folders[:] = [f for f in folders if f != ".git"]
+                folders[:] = [f for f in folders if f != ".git" and not excluded_folder(f)]
                 for name in files:
-                    lower = name.lower()
-                    if lower.endswith(".java") and "test" not in lower and os.path.isfile(src := os.path.join(folder, name)):
+                    src = os.path.join(folder, name)
+                    if analysed(src[len(root) + 1:]) and os.path.isfile(src):
                         chosen[src[len(root) + 1:]] = Path(src)
         for gone in self.copied - chosen.keys():
             remove(production / gone, production)

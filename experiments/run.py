@@ -77,15 +77,28 @@ def clone_failure(stderr: str) -> str:
     return "unavailable" if re.search(gone, stderr, re.IGNORECASE | re.MULTILINE) else "network"
 
 
+def cloned(target: Path) -> bool:
+    """Whether target holds a whole clone, which can be counted again."""
+    return (target / ".git").is_dir() and subprocess.run(
+        ["git", "-C", str(target), "rev-parse", "--verify", "--quiet", "HEAD"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
 def clone(row) -> dict:
-    """Clone a repository, once, and count what would be analysed. Kept in plan.json."""
+    """Clone a repository, once, and count what would be analysed. Kept in plan.json;
+    a plan of another rule of which files are analysed is counted again, from the same clone."""
     target = DATA / "repos" / folder(row["repo"])
     plan_file = DATA / "plans" / f"{folder(row['repo'])}.json"
     if plan_file.exists():
-        return json.loads(plan_file.read_text())
-    plan = {"repo": row["repo"], "stratum": row["stratum"], "role": row["role"], "status": "planned"}
+        plan = json.loads(plan_file.read_text())
+        if plan.get("rule") == clone_evo.RULE:
+            return plan
+    plan = {"repo": row["repo"], "stratum": row["stratum"], "role": row["role"], "status": "planned", "rule": clone_evo.RULE}
     target.parent.mkdir(parents=True, exist_ok=True)
+    failure = None
     for wait_seconds in (10, 30, None):  # a dropped connection is tried again, twice
+        if cloned(target):
+            break
         shutil.rmtree(target, ignore_errors=True)
         done = subprocess.run(["git", "clone", "--quiet", "--single-branch", "--no-tags", "--no-checkout",
                                row["url"] + ".git", str(target)], env=GIT_ENV, stdin=subprocess.DEVNULL,
@@ -103,7 +116,7 @@ def clone(row) -> dict:
     if commits:
         newest = commits[0].split()[0]
         files = clone_evo.git(target, "ls-tree", "-r", "--name-only", newest).splitlines()
-        plan["java_files"] = sum(f.lower().endswith(".java") and "test" not in f.lower().rsplit("/", 1)[-1] for f in files)
+        plan["java_files"] = sum(map(clone_evo.analysed, files))
         plan["first_commit_date"], plan["last_commit_date"] = commits[-1].split()[1], commits[0].split()[1]
     else:
         plan["status"] = "no_java_before_2020"
@@ -278,6 +291,7 @@ def analyse(plan, hours, memory, max_commits, only_patterns=False, first=None, r
     stopped = (out / "stopped.txt").read_text().split("\t", 1)[0] if (out / "stopped.txt").exists() else ""
     run["stopped"] = stopped or (reason if first else "")
     run["skipped_commits"] = lines(out / "skipped.txt")
+    run["rule"] = clone_evo.RULE
     if run["status"] not in ("done", "no_clones"):
         run["detail"] = " ".join(tail(out / "log.txt").split())[-200:]
     (out / "run.json").write_text(json.dumps(run))
@@ -318,8 +332,22 @@ def rerun_reason(run: dict) -> str:
 
 
 def finished(repo):
+    """The repository's run.json, if it has one of this rule of which files are analysed."""
     file = DATA / "results" / folder(repo) / "run.json"
-    return json.loads(file.read_text()) if file.exists() else None
+    run = json.loads(file.read_text()) if file.exists() else None
+    return run if run and run.get("rule") == clone_evo.RULE else None
+
+
+def refuse_other_rules(again: bool) -> None:
+    """Stop if results/ has results of another rule of which files are analysed:
+    a run would analyse those repositories again over them. With `again`, it may."""
+    other = [run.parent.name for run in (DATA / "results").glob("*/run.json")
+             if json.loads(run.read_text()).get("rule") != clone_evo.RULE]
+    if other and not again:
+        raise SystemExit(f"{len(other)} results in {DATA / 'results'} are from another rule of which files are "
+                         f"analysed (rule {clone_evo.RULE} leaves out test and generated code), such as {other[0]}. "
+                         f"Move them aside to keep them (mv {DATA / 'results'} {DATA / 'results-rule1'}; "
+                         f"also runs.csv), or use --again to analyse those repositories again over them.")
 
 
 def failed_before(repo) -> bool:
@@ -547,10 +575,11 @@ def main() -> int:
         rows = list(csv.DictReader(f))
     if args.part:
         rows = part(rows, args.part)
-    if args.only:
-        return run_only(rows, args)
     if args.plan:
         return plan_only(rows, args)
+    refuse_other_rules(args.again)
+    if args.only:
+        return run_only(rows, args)
     run_experiment(rows, args)
     return 0
 
