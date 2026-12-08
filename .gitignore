@@ -4,3 +4,5 @@ vendor/
 clone-results/
 rascal-shell-stable.jar
 experiments/data/
+.superpowers/
+docs/

@@ -28,7 +28,6 @@ from xml.sax.saxutils import escape
 
 import omniccg.core
 import omniccg.get_method_name
-from omniccg.cli_operations import write_xml_result
 from omniccg.core import execute_omniccg
 
 
@@ -243,6 +242,34 @@ def deep_stack() -> None:
     resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
 
 
+def memory_in_use(proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")) -> int:
+    """Bytes of memory this job holds that can't be given back: the anonymous
+    memory of its cgroup (this process and NiCad's; a job of run.py has a
+    cgroup of its own), not the files the kernel caches for it. Without a
+    cgroup, the most this process has held."""
+    try:
+        group = re.search(r"^0::(.*)$", (proc / "self" / "cgroup").read_text(), re.M).group(1).strip()
+        stat = (cgroups / group.lstrip("/") / "memory.stat").read_text()
+        return int(re.search(r"^anon (\d+)$", stat, re.M).group(1))
+    except (OSError, AttributeError, ValueError):
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
+class StopAnalysis(Exception):
+    """The analysis stops before `commit`: the memory in use (`used`) is above
+    `limit`. nr: the number of the last analysed commit."""
+
+    def __init__(self, nr: int, commit: str, used: int, limit: int):
+        super().__init__(f"{used} bytes in use, above {limit}, before commit {commit}")
+        self.nr, self.commit, self.used, self.limit = nr, commit, used, limit
+
+
+def check_memory(limit, nr: int, commit: str, used=None) -> None:
+    """Stop the analysis (StopAnalysis) before `commit` if the memory in use is above `limit` bytes."""
+    if limit is not None and (in_use := (used or memory_in_use)()) > limit:
+        raise StopAnalysis(nr, commit, in_use, limit)
+
+
 class Remembered:
     """A function of a Java file's content (and of other arguments, such as
     lines), computed once per content, like Functions: what is remembered are
@@ -273,10 +300,11 @@ def java_files(production: Path) -> list:
     return [file for file in sorted(production.rglob("*")) if file.suffix == ".java" and file.is_file()]
 
 
-def detect_clones(out: Path, rename: str) -> "Genealogy":
+def detect_clones(out: Path, rename: str, stop_at: int = None) -> "Genealogy":
     """Run NiCad's clone detection itself, instead of OmniCCG's call of nicad6,
     and OmniCCG's genealogy analysis as Genealogy. Returns the latter: its
-    write_pairs must be called when OmniCCG is done.
+    write_pairs must be called when OmniCCG is done. stop_at: bytes of memory
+    in use above which the analysis stops before the next commit (StopAnalysis).
 
     The same NiCad programs and parameters as nicad6's default.cfg (functions,
     threshold 0.30, at least 6 lines, clustered), but with identifiers renamed
@@ -306,6 +334,7 @@ def detect_clones(out: Path, rename: str) -> "Genealogy":
     skipped_file.unlink(missing_ok=True)
     commits_file.write_text("nr\tcommit\tdate\tjava_files\tchanged_java_files\n")
     numbers = {}
+    analysed = [0]  # the number of the last analysed commit
     stored = set()
     nicad = Path(omniccg.core.__file__).parent / "tools" / "NiCad"
     functions = Functions(nicad, rename)
@@ -326,6 +355,7 @@ def detect_clones(out: Path, rename: str) -> "Genealogy":
         work = production.parent
         if not numbers:
             numbers.update(history_numbers(Path(ctx.paths.hist_file).read_text(errors="replace")))
+        check_memory(stop_at, analysed[0], commit)  # the commit before is done, genealogy and all
         functions.place(production, Path(ctx.paths.repo_dir))
         functions.next_commit()
         try:
@@ -349,6 +379,7 @@ def detect_clones(out: Path, rename: str) -> "Genealogy":
             return
         finally:
             nr, day = numbers.get(commit, (0, ""))
+            analysed[0] = nr
             with commits_file.open("a") as f:
                 f.write(f"{nr}\t{commit}\t{day}\t{len(functions.digests)}\t"
                         f"{functions.changed()}\n")
@@ -577,6 +608,7 @@ class Genealogy:
         self.given = {}  # commit -> the versions given that commit, while its pairs wait
         self.waiting = {}  # commit -> NiCad's clone pairs, until they can be written
         self.density = Density(functions)
+        self.state = self.history = None  # OmniCCG's lineages and densities, and its history file, for finish()
 
     def index(self, number: int, lineage) -> None:
         """Index a lineage by its last version, instead of by the one before."""
@@ -596,6 +628,7 @@ class Genealogy:
 
     def __call__(self, ctx, nr: int, commit: str) -> None:
         print(f"Extract Code Code Genealogy (CCG) - Hash Commit {commit}")
+        self.state, self.history = ctx.state, ctx.paths.hist_file
         classes = omniccg.core.parseCloneClassFile(ctx, ctx.paths.clone_detector_xml)
         parsed = list(classes)  # as OmniCCG parses them again for the density
         lineages = ctx.state.p_lin_data
@@ -876,17 +909,6 @@ def speed_up() -> None:
     omniccg.core.time = NoSleep()
     omniccg.core.PrepareSourceCode = SourceCopy()
 
-    # OmniCCG rewrites all lineages to a file twice per commit, but uses only the
-    # last result, which it writes right after the density file.
-    write_lineages, write_density = omniccg.core.WriteLineageFile, omniccg.core.WriteDensityFile
-
-    def density_and_then_lineages(ctx, *args):
-        omniccg.core.WriteLineageFile = write_lineages
-        return write_density(ctx, *args)
-
-    omniccg.core.WriteLineageFile = lambda ctx, lineages, file: None
-    omniccg.core.WriteDensityFile = density_and_then_lineages
-
 
 def accept_any_encoding() -> None:
     """Let OmniCCG read files that aren't UTF-8 when it looks up method names."""
@@ -898,24 +920,84 @@ def accept_any_encoding() -> None:
     omniccg.get_method_name.open = tolerant
 
 
-def survive_the_end() -> None:
-    """OmniCCG ends by parsing the whole genealogy twice more: for its metrics
-    report (ccg_metrics.xml), and to join both into one text that clone_evo
-    doesn't use. With a long history that runs out of memory (guava, 4,086
-    commits) and loses the genealogy itself. So the join is left out, and a
-    failed report leaves ccg_metrics.xml empty: the pattern detection doesn't
-    use it."""
-    report = omniccg.core.generate_detailed_report
+def quiet_end() -> None:
+    """OmniCCG's own end of a run does nothing; finish() writes it instead.
+    OmniCCG builds the whole genealogy as one text, parses that again for its
+    metrics report, and joins both into one more text that clone_evo doesn't
+    use: gigabytes for a long history (guava ran out of memory there and lost
+    the genealogy itself). It also rewrote all lineages twice per commit."""
+    core = omniccg.core
+    core.WriteLineageFile = lambda ctx, lineages, filename: None
+    core.WriteDensityFile = lambda ctx, densities, filename: None
+    core.generate_detailed_report = lambda lineages_xml, *args: ""
+    core.build_genealogy_xml = lambda lineages_xml, metrics_xml: None
 
-    def tolerant(xml_text, *args):
-        try:
-            return report(xml_text, *args)
-        except (MemoryError, ET.ParseError) as e:
-            print(f"OmniCCG's metrics report failed ({e}); ccg_metrics.xml is left empty.")
-            return "<metrics></metrics>"
 
-    omniccg.core.generate_detailed_report = tolerant
-    omniccg.core.build_genealogy_xml = lambda lineages_xml, metrics_xml: None
+def write_genealogy(lineages: list, path: Path) -> None:
+    """OmniCCG's genealogy file, the same bytes, written lineage by lineage
+    instead of from one text of the whole genealogy."""
+    with path.open("w", encoding="utf-8") as f:
+        f.write("<lineages>\n")
+        for lineage in lineages:
+            f.write(lineage.toXML())
+        f.write("</lineages>\n")
+
+
+METRICS = """
+import json, sys
+from pathlib import Path
+try:  # the first process to be killed if memory runs out, not the analysis
+    Path("/proc/self/oom_score_adj").write_text("1000")
+except OSError:
+    pass
+from omniccg.metrics import generate_detailed_report
+out, commits, density = Path(sys.argv[1]), int(sys.argv[2]), json.loads(Path(sys.argv[3]).read_text())
+report = generate_detailed_report((out / "ccg_data.xml").read_text(encoding="utf-8"), commits, [tuple(d) for d in density])
+(out / "ccg_metrics.xml.writing").write_text(report, encoding="utf-8")
+"""
+
+
+def write_metrics(out: Path, commits: int, density: list) -> None:
+    """OmniCCG's metrics report (ccg_metrics.xml) of out/ccg_data.xml, in a
+    process of its own: it parses the whole genealogy, and if that runs out of
+    memory it is the one to be killed. If it fails, ccg_metrics.xml is left
+    empty; nothing else uses it. commits: OmniCCG's number of commits (the last
+    version number), density: its density per commit."""
+    densities, report = out / "density.json", out / "ccg_metrics.xml.writing"
+    densities.write_text(json.dumps(density))
+    done = subprocess.run([sys.executable, "-c", METRICS, str(out), str(commits), str(densities)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    densities.unlink()
+    if done.returncode == 0 and report.exists():
+        report.replace(out / "ccg_metrics.xml")
+        return
+    report.unlink(missing_ok=True)
+    print(f"OmniCCG's metrics report failed ({' '.join(done.stderr.split())[-200:] or done.returncode}); "
+          "ccg_metrics.xml is left empty.")
+    (out / "ccg_metrics.xml").write_text("<metrics></metrics>")
+
+
+def history_length(history) -> int:
+    """How many commits OmniCCG's history file lists: its number of commits."""
+    return sum(1 for line in Path(history).read_text(errors="replace").splitlines() if line.strip())
+
+
+def finish(out: Path, genealogy: "Genealogy", last_nr) -> bool:
+    """Write the genealogy OmniCCG made (ccg_data.xml, ccg_metrics.xml) and what
+    the pattern detection reads (lineages.xml, pairs/). last_nr: the number of
+    the last analysed commit if the analysis stopped early (the metrics count
+    the lineages alive there), else None. False if there is no genealogy."""
+    state = genealogy.state
+    if state is None or not state.p_lin_data:
+        return False
+    out.mkdir(parents=True, exist_ok=True)
+    write_genealogy(state.p_lin_data, out / "ccg_data.xml")
+    density = list(state.p_dens_data)
+    genealogy.state = state = None  # the genealogy can go before the report parses its file
+    write_metrics(out, last_nr if last_nr is not None else history_length(genealogy.history), density)
+    last_versions_per_commit(out)
+    shrink_pairs(out)  # only now is it known which versions the pattern detection uses
+    return True
 
 
 def main() -> int:
@@ -934,6 +1016,9 @@ def main() -> int:
     limit = parser.add_mutually_exclusive_group()
     limit.add_argument("--first", type=int, metavar="N", help="only the oldest N of those commits")
     limit.add_argument("--last", type=int, metavar="N", help="only the newest N of those commits")
+    parser.add_argument("--stop-at-memory", type=float, metavar="GB",
+                        help="stop before the next commit once the job holds more than GB of memory, keeping the "
+                             "commits analysed until then (stopped.txt says where)")
     args = parser.parse_args()
     if args.until and not args.main_line:
         parser.error("--until needs --main-line")
@@ -954,25 +1039,26 @@ def main() -> int:
     if args.main_line:
         main_line(args.until)
     limit_history(args.first, args.last)
-    genealogy = detect_clones(out, args.rename)
+    genealogy = detect_clones(out, args.rename, int(args.stop_at_memory * 2**30) if args.stop_at_memory else None)
     speed_up()
     accept_any_encoding()
-    survive_the_end()
-    for old in ("ccg_data.xml", "ccg_metrics.xml"):  # don't leave a previous run's result behind
+    quiet_end()
+    for old in ("ccg_data.xml", "ccg_metrics.xml", "lineages.xml", "stopped.txt"):  # don't leave a previous run's behind
         (out / old).unlink(missing_ok=True)
     source = str(clean_clone(repo))
-    # OmniCCG requires git_repository even when it copies from local_path.
-    _, lineages, metrics = execute_omniccg(
-        {"git_repository": source, "local_path": source, "user_settings": user})
+    last_nr = None
+    try:
+        # OmniCCG requires git_repository even when it copies from local_path.
+        execute_omniccg({"git_repository": source, "local_path": source, "user_settings": user})
+    except StopAnalysis as stop:
+        last_nr = stop.nr
+        (out / "stopped.txt").write_text(f"memory\t{stop.nr}\t{stop.commit}\t{stop.used}\t{stop.limit}\n")
+        print(f"Stopped before commit {stop.commit}: {stop.used / 2**30:.2f} GB of memory in use, above "
+              f"{stop.limit / 2**30:.2f} GB. The {stop.nr} commits analysed until then are kept.")
     genealogy.write_pairs()  # the last commit's
-    if lineages is None and metrics is None:
+    if not finish(out, genealogy, last_nr):
         print("OmniCCG found no clone genealogy.")
         return 0
-    out.mkdir(parents=True, exist_ok=True)
-    write_xml_result(lineages, metrics, str(out))
-    lineages = metrics = None  # gigabytes, for a long history
-    last_versions_per_commit(out)
-    shrink_pairs(out)  # only now is it known which versions the pattern detection uses
     print(f"Done: results in {out}")
     return 0
 

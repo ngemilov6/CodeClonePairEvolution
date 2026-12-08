@@ -1,23 +1,34 @@
 #!/usr/bin/env python3
 """Run the tool on the repositories in sample.csv.
 
-    .venv/bin/python experiments/run.py --plan      only clone and count, and estimate the time
-    .venv/bin/python experiments/run.py             analyse them, 6 at a time
-    .venv/bin/python experiments/run.py --first 1   only the first 1 of each stratum
+    .venv/bin/python experiments/run.py --plan       only clone and count the first ones, and estimate the time
+    .venv/bin/python experiments/run.py              analyse until 300 have succeeded, 100 per stratum
+    .venv/bin/python experiments/run.py --jobs 15 --memory 8 --retry
+    .venv/bin/python experiments/run.py --target 3   one per stratum, to try it out
     .venv/bin/python experiments/run.py --only owner/name ...
-    .venv/bin/python experiments/run.py --part 1/2  half of the sample, for one of two machines
-    .venv/bin/python experiments/run.py --retry     also those that failed before, e.g. with more --memory;
-                                                    if only the pattern detection failed, only it is run again
+    .venv/bin/python experiments/run.py --part 1/2   half of the sample, for one of two machines
 
 Analyses every main-line commit before 2020 that changes Java code. Results go to
 experiments/data/results/<owner>__<name>/; experiments/runs.csv says what happened
 to each repository. Finished repositories are not run again (--again does that),
-so an interrupted run can simply be restarted.
+so an interrupted run can simply be restarted; --retry gives the failures of an
+earlier run one more try (only the pattern detection, if only it failed).
 
-A selected repository that no longer exists or has no Java code before 2020 is
-replaced by the next reserve of its stratum. One that fails or takes too long is
-not: that would favour small projects. Nor is one whose clone failed for another
-reason, such as a dropped connection: run again to clone it.
+Each stratum is analysed in its random draw order (sample.csv) until it has its
+share of --target successes. Its sample is the shortest prefix of the draw order
+with that many successes: a repository that fails is replaced by the next one,
+and the run waits for slow ones, so that the sample doesn't depend on which
+finish first. A few more (--extras) run ahead, so that a late failure finds its
+replacement running or done; those beyond the sample are "extra". A repository
+that no longer exists, has no Java code before 2020 or can't be cloned is
+excluded. See schedule.py.
+
+A job that runs short of memory keeps what it can: clone_evo.py stops before the
+next commit and keeps the commits analysed until then; if the job is still
+killed, or the pattern detection runs out of memory, it is run again on its
+first commits (one fewer than it got through; half as many after the pattern
+detection), until it fits. run.json says how many commits were analysed and why
+it stopped.
 """
 import argparse
 import csv
@@ -28,22 +39,30 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
 import clone_evo  # noqa: E402
+import schedule  # noqa: E402
 
 UNTIL = "2020-01-01"
-DATA = HERE / "data"
-PATTERN_TIMEOUT = 2 * 3600
-RUN_FIELDS = ["repo", "stratum", "role", "status", "head", "commits", "java_files", "first_commit_date", "last_commit_date",
-              "skipped_commits", "omniccg_seconds", "patterns_seconds", "detail"]
+DATA = Path(os.environ.get("CLONE_EVO_DATA") or HERE / "data")
+RUNS = DATA.parent / "runs.csv"
+PATTERN_TIMEOUT = None
+STOP_AT = 0.75  # clone_evo.py stops above this share of its job's memory
+RUN_FIELDS = ["repo", "stratum", "order", "role", "sample", "status", "analysed_commits", "stopped", "report", "head", "commits",
+              "java_files", "first_commit_date", "last_commit_date", "skipped_commits", "omniccg_seconds",
+              "patterns_seconds", "detail"]
 # Never ask for a password (a deleted repository looks private), and skip large files.
 GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
+RUNNING = {}  # repository (or process id) -> its job's process now running
+STOPPED = set()  # repositories whose job the run stops itself
+LOCK = threading.Lock()
 
 
 def folder(repo: str) -> str:
@@ -66,15 +85,15 @@ def clone(row) -> dict:
         return json.loads(plan_file.read_text())
     plan = {"repo": row["repo"], "stratum": row["stratum"], "role": row["role"], "status": "planned"}
     target.parent.mkdir(parents=True, exist_ok=True)
-    for wait in (10, 30, None):  # a dropped connection is tried again, twice
+    for wait_seconds in (10, 30, None):  # a dropped connection is tried again, twice
         shutil.rmtree(target, ignore_errors=True)
         done = subprocess.run(["git", "clone", "--quiet", "--single-branch", "--no-tags", "--no-checkout",
                                row["url"] + ".git", str(target)], env=GIT_ENV, stdin=subprocess.DEVNULL,
                               stderr=subprocess.PIPE, text=True, errors="replace")
         failure = clone_failure(done.stderr) if done.returncode != 0 else None
-        if failure != "network" or wait is None:
+        if failure != "network" or wait_seconds is None:
             break
-        time.sleep(wait)
+        time.sleep(wait_seconds)
     if failure:  # not kept in plans/: tried again next time
         return {**plan, "status": "unavailable" if failure == "unavailable" else "clone_failed",
                 "detail": " ".join(done.stderr.split())[-200:]}
@@ -93,11 +112,17 @@ def clone(row) -> dict:
     return plan
 
 
-def limited(command, seconds, log, **options) -> tuple:
-    """Run a command, and kill it with all its children after some seconds."""
+def limited(command, seconds, log, repo=None, **options) -> tuple:
+    """Run a command, and kill it with all its children after some seconds
+    (None: no limit), or when stop_jobs() stops its repository."""
     start = time.monotonic()
-    process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                               start_new_session=True, **options)
+    with LOCK:
+        if repo in STOPPED:
+            return -9, 0
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                   start_new_session=True, **options)
+        key = repo or process.pid
+        RUNNING[key] = process
     try:
         code = process.wait(timeout=seconds)
     except BaseException as e:  # too slow, or we are being stopped ourselves
@@ -106,7 +131,24 @@ def limited(command, seconds, log, **options) -> tuple:
         if not isinstance(e, subprocess.TimeoutExpired):
             raise
         code = "timeout"
+    finally:
+        with LOCK:
+            RUNNING.pop(key, None)
     return code, round(time.monotonic() - start)
+
+
+def stop_jobs(repos=None) -> None:
+    """Kill the jobs of these repositories (all, if None), with all their processes,
+    and start nothing more for them."""
+    with LOCK:
+        keys = list(RUNNING) if repos is None else list(repos)
+        STOPPED.update(key for key in keys if isinstance(key, str))
+        processes = [RUNNING[key] for key in keys if key in RUNNING]
+    for process in processes:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def memory_limited(command, gigabytes) -> list:
@@ -172,12 +214,17 @@ def patterns_only(repo) -> bool:
     return bool(run) and run["status"].startswith("patterns_") and (DATA / "results" / folder(repo) / "ccg_data.xml").exists()
 
 
-def analyse(plan, hours, memory, max_commits, only_patterns=False) -> dict:
-    name = folder(plan["repo"])
+def analyse(plan, hours, memory, max_commits, only_patterns=False, first=None, reason="") -> dict:
+    """One repository: OmniCCG (clone_evo.py), then the pattern detection, each a
+    process within `memory` GB and `hours`. first: only the first N commits,
+    because a run on more ran out of memory (`reason` says where); else at most
+    the newest max_commits. Returns status "stopped", and leaves no run.json, if
+    the run stopped the job itself."""
+    repo, name = plan["repo"], folder(plan["repo"])
     out = DATA / "results" / name
     workspace = Path(clone_evo.omniccg.core.__file__).parent / "cloned_repositories" / name
     if only_patterns:
-        before = finished(plan["repo"])
+        before = finished(repo)
         run = {**plan, "omniccg_seconds": before.get("omniccg_seconds")}
     else:
         shutil.rmtree(out, ignore_errors=True)
@@ -185,32 +232,89 @@ def analyse(plan, hours, memory, max_commits, only_patterns=False) -> dict:
         run = dict(plan)
     with (out / "log.txt").open("a" if only_patterns else "w") as log:
         if only_patterns:
-            code, status = 0, None
+            status = None
             print(f"\n=== pattern detection again, with {memory or 'unlimited'} GB", file=log, flush=True)
             # Results from before kept every version and every clone pair, too much to read
             clone_evo.last_versions_per_commit(out)
             clone_evo.shrink_pairs(out)
         else:
-            code, run["omniccg_seconds"] = limited(memory_limited(
-                [sys.executable, "-u", str(ROOT / "clone_evo.py"), str(DATA / "repos" / name), "--out", str(out),
-                 "--main-line", "--until", UNTIL, "--rename", "blind", "--last", str(max_commits)], memory),
-                hours * 3600, log, env=GIT_ENV)
+            command = [sys.executable, "-u", str(ROOT / "clone_evo.py"), str(DATA / "repos" / name), "--out", str(out),
+                       "--main-line", "--until", UNTIL, "--rename", "blind"]
+            if first:
+                command += ["--first", str(first)]
+            elif max_commits:
+                command += ["--last", str(max_commits)]
+            if memory and shutil.which("systemd-run"):  # only a job of its own can watch its own memory
+                command += ["--stop-at-memory", f"{memory * STOP_AT:g}"]
+            code, run["omniccg_seconds"] = limited(memory_limited(command, memory), hours * 3600 if hours else None,
+                                                   log, repo=repo, env=GIT_ENV)
             status = omniccg_status(code, out)
         if status:
             run["status"] = status
         else:
+            for old in ("pairs.csv", "periods.csv", "patterns.html"):  # only what this run writes counts
+                (out / old).unlink(missing_ok=True)
             log.flush()
+            start = log.tell()
             code, run["patterns_seconds"] = limited(memory_limited(
                 ["java", java_heap(memory or 4), "-jar", str(ROOT / "rascal-shell-stable.jar"), "Patterns", str(out)], memory),
-                PATTERN_TIMEOUT, log, cwd=ROOT / "patterns")
-            ok = code == 0 and (out / "pairs.csv").exists() and (out / "patterns.html").exists()
-            run["status"] = "done" if ok else "patterns_" + outcome(code, "failed", out / "log.txt")
+                PATTERN_TIMEOUT, log, repo=repo, cwd=ROOT / "patterns")
+            log.flush()
+            if code == 0 and (out / "pairs.csv").exists() and (out / "patterns.html").exists():
+                run["status"] = "done"
+            elif results_written(out, start):  # only the report failed: the results stand
+                run["status"], run["report"] = "done", "patterns_" + outcome(code, "failed", out / "log.txt")
+            else:
+                run["status"] = "patterns_" + outcome(code, "failed", out / "log.txt")
+    shutil.rmtree(workspace, ignore_errors=True)
+    with LOCK:
+        stopped_by_run = repo in STOPPED
+        STOPPED.discard(repo)
+    if stopped_by_run:
+        if not only_patterns:  # its partial results are of no use (OmniCCG's of an earlier run are kept)
+            shutil.rmtree(out, ignore_errors=True)
+        return {**plan, "status": "stopped"}
+    run["analysed_commits"] = max(lines(out / "commits.tsv") - 1, 0)
+    stopped = (out / "stopped.txt").read_text().split("\t", 1)[0] if (out / "stopped.txt").exists() else ""
+    run["stopped"] = stopped or (reason if first else "")
     run["skipped_commits"] = lines(out / "skipped.txt")
     if run["status"] not in ("done", "no_clones"):
         run["detail"] = " ".join(tail(out / "log.txt").split())[-200:]
-    shutil.rmtree(workspace, ignore_errors=True)
     (out / "run.json").write_text(json.dumps(run))
     return run
+
+
+def results_written(out: Path, start: int) -> bool:
+    """Whether the pattern detection wrote its results, pairs.csv and periods.csv,
+    whole: it prints "Clone pairs:" (in out/log.txt after position `start`)
+    right after writing them, and only then makes the report (patterns.html),
+    which for hundreds of thousands of pairs can run out of memory alone."""
+    if not ((out / "pairs.csv").exists() and (out / "periods.csv").exists()):
+        return False
+    with (out / "log.txt").open("rb") as log:
+        log.seek(start)
+        return b"\nClone pairs: " in b"\n" + log.read()
+
+
+def classify(run: dict) -> tuple:
+    """What a job's run means for its repository: success, failure, excluded,
+    stopped (by the run itself), or rerun on the first N commits, with N."""
+    status, analysed = run["status"], run.get("analysed_commits") or 0
+    if status in ("unavailable", "no_java_before_2020", "clone_failed"):
+        return "excluded", None
+    if status == "stopped":
+        return "stopped", None
+    if status in ("done", "no_clones"):
+        return ("success", None) if analysed else ("failure", None)
+    if status == "out_of_memory" and analysed - 1 >= 1:  # killed inside a commit, maybe after its line was written
+        return "rerun", analysed - 1
+    if status == "patterns_out_of_memory" and analysed // 2 >= 1:
+        return "rerun", analysed // 2
+    return "failure", None
+
+
+def rerun_reason(run: dict) -> str:
+    return "patterns_memory" if run["status"].startswith("patterns_") else "memory"
 
 
 def finished(repo):
@@ -223,22 +327,6 @@ def failed_before(repo) -> bool:
     return bool(run) and run["status"] not in ("done", "no_clones")
 
 
-def choose(rows, first, pool) -> tuple:
-    """The plans of the selected repositories, with replacements; of those replaced;
-    and of those whose clone failed, which are not replaced."""
-    chosen, replaced, failed = [], [], []
-    for stratum in dict.fromkeys(r["stratum"] for r in rows):
-        candidates = [r for r in rows if r["stratum"] == stratum]
-        wanted = sum(r["role"] == "selected" for r in candidates)
-        wanted = min(wanted, first) if first else wanted
-        while wanted and candidates:
-            batch, candidates = candidates[:wanted], candidates[wanted:]
-            for plan in pool.map(clone, batch):
-                {"planned": chosen, "clone_failed": failed}.get(plan["status"], replaced).append(plan)
-                wanted -= plan["status"] in ("planned", "clone_failed")
-    return chosen, replaced, failed
-
-
 def part(rows, which: str) -> list:
     """Part K of N of the sample ("K/N"): the rows whose order in their stratum is
     K, K + N, K + 2N, ... Each part gets its share of every stratum, selected and
@@ -249,86 +337,221 @@ def part(rows, which: str) -> list:
     return [r for r in rows if (int(r["order"]) - 1) % n == k - 1]
 
 
-def write_runs(runs) -> None:
-    with (HERE / "runs.csv").open("w", newline="") as f:
+def members(stratum: list, target: int) -> list:
+    """The stratum's sample once known, else what it needs so far (the sample will include it)."""
+    known = schedule.sample(stratum, target)
+    return known if known is not None else schedule.needed(stratum, target)
+
+
+def summary(strata: dict, target: int) -> list:
+    """Per stratum: the size of its sample, how many of it succeeded and failed,
+    how many repositories were excluded, and how many finished beyond the sample."""
+    result = []
+    for name, stratum in strata.items():
+        sample = members(stratum, target)
+        inside = {id(x) for x in sample}
+        result.append({"stratum": name, "sample": len(sample),
+                       "succeeded": sum(x.state == "success" for x in sample),
+                       "failed": sum(x.state == "failure" for x in sample),
+                       "excluded": sum(x.state == "excluded" for x in stratum),
+                       "extras": sum(x.state in ("success", "failure") and id(x) not in inside for x in stratum)})
+    return result
+
+
+def write_runs(strata: dict, target: int, runs: dict) -> None:
+    """runs.csv: every repository reached, with whether it is in the sample."""
+    rows = []
+    for stratum in strata.values():
+        inside = {id(x) for x in members(stratum, target)}
+        for x in stratum:
+            if x.repo in runs:
+                sample = ("excluded" if x.state == "excluded" else "yes" if id(x) in inside
+                          else "extra" if x.state in ("success", "failure") else "")
+                rows.append({**runs[x.repo], "repo": x.repo, "stratum": x.stratum, "order": x.order, "sample": sample})
+    RUNS.parent.mkdir(parents=True, exist_ok=True)
+    with RUNS.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=RUN_FIELDS, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(runs)
+        writer.writerows(rows)
 
 
-def show_plan(chosen, replaced, failed, jobs, max_commits) -> None:
+def candidates(rows, args) -> tuple:
+    """The strata in draw order as schedule.Candidates, the target per stratum,
+    what earlier runs left (repo -> run), and the reruns and retries they call
+    for (repo -> (first commits, reason, pattern detection only))."""
+    strata, runs, pending = {}, {}, {}
+    for row in sorted(rows, key=lambda r: int(r["order"])):
+        strata.setdefault(row["stratum"], []).append(schedule.Candidate(row["repo"], row["stratum"], int(row["order"])))
+    target = -(-args.target // len(strata)) if strata else 0
+    for x in (x for stratum in strata.values() for x in stratum):
+        run = None if args.again else finished(x.repo)
+        if run is None:
+            continue
+        runs[x.repo] = run
+        kind, n = classify(run)
+        if kind == "rerun":
+            pending[x.repo] = (n, rerun_reason(run), False)
+        elif kind == "failure" and args.retry:
+            pending[x.repo] = (None, "", patterns_only(x.repo))
+        elif kind != "stopped":
+            x.state = kind
+    return strata, target, runs, pending
+
+
+def plan_needed(strata: dict, target: int, extras: int, by_repo: dict, runs: dict, plans: dict, pool) -> None:
+    """Clone and count what the walk needs next (schedule.to_plan), until it needs no more."""
+    while todo := schedule.to_plan(strata, target, extras):
+        for x, plan in zip(todo, pool.map(lambda x: clone(by_repo[x.repo]), todo)):
+            x.planned, plans[x.repo] = True, plan
+            if x.state != "new":  # finished before: its result stands
+                continue
+            if plan["status"] == "planned":
+                x.size = plan["commits"] * plan["java_files"]
+                runs.setdefault(x.repo, {**plan, "status": "not_run"})
+            else:
+                x.state, runs[x.repo] = "excluded", plan
+
+
+def run_experiment(rows, args) -> dict:
+    """Analyse the sample in draw order until every stratum has its successes; returns repo -> run."""
+    strata, target, runs, pending = candidates(rows, args)
+    by_repo, plans, futures, stopping = {r["repo"]: r for r in rows}, {}, {}, set()
+
+    def job(x, first, reason, only):
+        try:
+            result = analyse(plans[x.repo], args.hours, args.memory, args.max_commits,
+                             only_patterns=only, first=first, reason=reason)
+        except Exception as e:  # one repository must not stop the others
+            result = {**plans[x.repo], "status": "failed", "detail": repr(e)[:200]}
+        partial = f", first {first} commits after running out of memory" if first else ""
+        print(f"{time.strftime('%H:%M')} {x.repo}: {result['status']}{partial} ({result.get('omniccg_seconds', '?')} s)",
+              flush=True)
+        return result
+
+    with ThreadPoolExecutor(4) as planner, ThreadPoolExecutor(max(args.jobs, 1)) as pool:
+        try:
+            while True:
+                plan_needed(strata, target, args.extras, by_repo, runs, plans, planner)
+                stop = [x.repo for x in schedule.to_stop(strata, target) if x.repo not in stopping]
+                if stop:
+                    stopping.update(stop)
+                    stop_jobs(stop)
+                for x in schedule.to_start(strata, target, args.extras, args.jobs - len(futures)):
+                    first, reason, only = pending.pop(x.repo, (None, "", False))
+                    x.state = "running"
+                    futures[pool.submit(job, x, first, reason, only)] = x
+                write_runs(strata, target, runs)
+                if not futures:
+                    break
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    x = futures.pop(future)
+                    result = future.result()
+                    kind, n = classify(result)
+                    x.state = "new" if kind in ("rerun", "stopped") else kind
+                    if kind == "rerun":
+                        pending[x.repo] = (n, rerun_reason(result), False)
+                    if kind != "stopped":
+                        runs[x.repo] = result
+        except KeyboardInterrupt:
+            stop_jobs()
+            raise
+    write_runs(strata, target, runs)
+    print(f"\n{'stratum':8} {'sample':>7} {'succeeded':>10} {'failed':>7} {'excluded':>9} {'extras':>7}")
+    for s in summary(strata, target):
+        print(f"{s['stratum']:8} {s['sample']:7} {s['succeeded']:10} {s['failed']:7} {s['excluded']:9} {s['extras']:7}")
+    return runs
+
+
+def show_plan(plans, excluded, jobs, max_commits) -> None:
     print(f"{'repository':45} {'stratum':8} {'commits':>8} {'files':>7} {'est. hours':>11}")
     hours = []
-    for p in sorted(chosen, key=lambda p: -p["commits"] * p["java_files"]):
+    for p in sorted(plans, key=lambda p: -p["commits"] * p["java_files"]):
         # Rough: dnsjava took 0.19 s per commit with about 220 files at the end.
-        hours.append(min(p["commits"], max_commits) * (0.1 + 0.0005 * p["java_files"]) / 3600)
+        hours.append(min(p["commits"], max_commits or p["commits"]) * (0.1 + 0.0005 * p["java_files"]) / 3600)
         print(f"{p['repo'][:45]:45} {p['stratum']:8} {p['commits']:8} {p['java_files']:7} {hours[-1]:11.1f}")
-    for p in replaced:
-        print(f"{p['repo'][:45]:45} {p['stratum']:8} replaced: {p['status']} {p.get('detail', '')}")
-    for p in failed:
-        print(f"{p['repo'][:45]:45} {p['stratum']:8} NOT CLONED, run again: {p.get('detail', '')}")
-    print(f"\n{len(chosen)} repositories, {sum(p['commits'] for p in chosen)} commits. Rough estimate: {sum(hours):.0f} hours of "
+    for p in excluded:
+        print(f"{p['repo'][:45]:45} {p['stratum']:8} excluded: {p['status']} {p.get('detail', '')}")
+    print(f"\n{len(plans)} repositories, {sum(p['commits'] for p in plans)} commits. Rough estimate: {sum(hours):.0f} hours of "
           f"work, at least {max(sum(hours) / jobs, max(hours, default=0)):.1f} hours with {jobs} at a time.")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--plan", action="store_true", help="only clone and count")
-    parser.add_argument("--jobs", type=int, default=6, help="repositories at a time (default: 6)")
-    parser.add_argument("--hours", type=float, default=24, help="time limit per repository (default: 24)")
-    parser.add_argument("--memory", type=float, default=12, metavar="GB",
-                        help="memory limit per repository, without swap (default: 12; 0: none)")
-    parser.add_argument("--max-commits", type=int, default=3000, metavar="N",
-                        help="analyse at most the newest N main-line commits before 2020 (default: 3000)")
-    parser.add_argument("--first", type=int, help="only the first so many of each stratum")
-    parser.add_argument("--only", nargs="+", metavar="OWNER/NAME", help="only these, of the sample's selection or reserves")
-    parser.add_argument("--part", metavar="K/N", help="only part K of N of the sample, to split it over N machines")
-    parser.add_argument("--again", action="store_true", help="also run finished repositories again")
-    parser.add_argument("--retry", action="store_true",
-                        help="also run again the repositories that failed (not done and not no_clones)")
-    args = parser.parse_args()
+def plan_only(rows, args) -> int:
+    """Clone and count the repositories the run would start with, and estimate the time."""
+    strata, target, runs, _ = candidates(rows, args)
+    plans = {}
+    with ThreadPoolExecutor(4) as planner:
+        plan_needed(strata, target, args.extras, {r["repo"]: r for r in rows}, runs, plans, planner)
+    reached = [x for stratum in strata.values() for x in stratum if x.repo in plans]
+    show_plan([plans[x.repo] for x in reached if x.state == "new"], [plans[x.repo] for x in reached if x.state == "excluded"],
+              args.jobs, args.max_commits)
+    return 0
 
-    with (HERE / "sample.csv").open(newline="") as f:
-        rows = list(csv.DictReader(f))
-    if args.part:
-        rows = part(rows, args.part)
+
+def run_only(rows, args) -> int:
+    """Only the repositories named, without a target or replacements."""
     with ThreadPoolExecutor(4) as pool:
-        if args.only:
-            plans = list(pool.map(clone, [r for r in rows if r["repo"] in args.only]))
-            chosen = [p for p in plans if p["status"] == "planned"]
-            failed = [p for p in plans if p["status"] == "clone_failed"]
-            replaced = [p for p in plans if p["status"] not in ("planned", "clone_failed")]
-        else:
-            chosen, replaced, failed = choose(rows, args.first, pool)
-    show_plan(chosen, replaced, failed, args.jobs, args.max_commits)
-    if failed:
-        print(f"\n{len(failed)} could not be cloned. Run this again to clone them; finished repositories are kept.")
-    if args.plan:
-        return 0
-
-    runs = {p["repo"]: finished(p["repo"]) or {**p, "status": "not_run"} for p in chosen}
-    todo = [p for p in chosen if args.again or not finished(p["repo"]) or args.retry and failed_before(p["repo"])]
-    # The longest first, so that the last one doesn't run alone for hours.
-    todo.sort(key=lambda p: -p["commits"] * p["java_files"])
-    if args.only and (HERE / "runs.csv").exists():  # keep the other repositories' rows
-        with (HERE / "runs.csv").open(newline="") as f:
-            runs = {**{r["repo"]: r for r in csv.DictReader(f)}, **runs}
-    runs.update({p["repo"]: p for p in replaced + failed})
-    write_runs(runs.values())
+        plans = list(pool.map(clone, [r for r in rows if r["repo"] in args.only]))
+    todo = [p for p in plans if p["status"] == "planned" and (args.again or not finished(p["repo"])
+                                                              or args.retry and failed_before(p["repo"]))]
+    previous = {}
+    if RUNS.exists():
+        with RUNS.open(newline="") as f:
+            previous = {r["repo"]: r for r in csv.DictReader(f)}
+    runs = {**previous, **{p["repo"]: finished(p["repo"]) or p for p in plans}}
 
     def one(plan):
         try:
             run = analyse(plan, args.hours, args.memory, args.max_commits,
                           only_patterns=args.retry and not args.again and patterns_only(plan["repo"]))
-        except Exception as e:  # one repository must not stop the others
+        except Exception as e:
             run = {**plan, "status": "failed", "detail": repr(e)[:200]}
         print(f"{time.strftime('%H:%M')} {run['repo']}: {run['status']} ({run.get('omniccg_seconds', '?')} s)", flush=True)
         return run
 
     def record(run):
         runs[run["repo"]] = run
-        write_runs(runs.values())
-    run_in_parallel(todo, args.jobs, one, record)
+        with RUNS.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=RUN_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(runs.values())
+    try:
+        run_in_parallel(todo, args.jobs, one, record)
+    except KeyboardInterrupt:
+        stop_jobs()
+        raise
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--plan", action="store_true", help="only clone and count the first ones, and estimate the time")
+    parser.add_argument("--jobs", type=int, default=6, help="repositories at a time (default: 6)")
+    parser.add_argument("--hours", type=float, help="time limit per repository (default: none)")
+    parser.add_argument("--memory", type=float, default=12, metavar="GB",
+                        help="memory limit per repository, without swap (default: 12; 0: none)")
+    parser.add_argument("--max-commits", type=int, metavar="N",
+                        help="analyse at most the newest N main-line commits before 2020 (default: all)")
+    parser.add_argument("--target", type=int, default=300,
+                        help="successful repositories to reach, as evenly over the strata as they divide (default: 300)")
+    parser.add_argument("--extras", type=int, default=2,
+                        help="repositories per stratum run ahead of need, in draw order (default: 2)")
+    parser.add_argument("--only", nargs="+", metavar="OWNER/NAME", help="only these, without a target or replacements")
+    parser.add_argument("--part", metavar="K/N", help="only part K of N of the sample, to split it over N machines")
+    parser.add_argument("--again", action="store_true", help="also run finished repositories again")
+    parser.add_argument("--retry", action="store_true",
+                        help="give the repositories that failed in an earlier run one more try")
+    args = parser.parse_args()
+
+    with (HERE / "sample.csv").open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    if args.part:
+        rows = part(rows, args.part)
+    if args.only:
+        return run_only(rows, args)
+    if args.plan:
+        return plan_only(rows, args)
+    run_experiment(rows, args)
     return 0
 
 

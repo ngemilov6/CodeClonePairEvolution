@@ -196,18 +196,23 @@ If the code of all these pairs would make the page larger than 25 MB, it's left 
 `experiments/` runs the tool on a sample of `repos_combined.json`:
 
 ```bash
-python3 experiments/sample.py               # draw 100 repositories (34/33/33 per size stratum, fixed seed)
-.venv/bin/python experiments/run.py --plan  # clone them, count the commits, estimate the time
-.venv/bin/python experiments/run.py         # analyse them, 6 at a time; restart it to resume
+python3 experiments/sample.py               # the draw order of every repository per size stratum (fixed seed)
+.venv/bin/python experiments/run.py --plan  # clone the first ones, count the commits, estimate the time
+.venv/bin/python experiments/run.py --jobs 15 --memory 8   # analyse until 300 succeeded; restart it to resume
+.venv/bin/python experiments/run.py --target 3   # one per stratum, to try it out
 .venv/bin/python experiments/run.py --part 1/2   # only half of them; --part 2/2 on a second machine
 .venv/bin/python experiments/rq1.py         # RQ1: tables and figures in experiments/rq1/
 ```
 
-`run.py` analyses several repositories at once, one process each (`--jobs N`, default 6), the largest first; as soon as one ends, the next starts. One repository's commits are analysed one after another, on one core. Each repository gets at most `--memory GB` (default 12, without swap; the pattern detection of a medium project, such as error-prone, peaked at 7.2 GB): a job that needs more is stopped and recorded as `out_of_memory`, instead of slowing down the machine. This uses systemd (`systemd-run --user`); without it, there is no limit, and on a cluster the scheduler's limit applies. Java gets three quarters of it. `--max-commits N` (default 3,000) analyses at most the newest N main-line commits before 2020 of a repository.
+**The sample.** `repos_combined.json` (2,365 repositories) is split into three equally large strata by number of commits, and each stratum gets a random draw order over all its repositories (`order` in `sample.csv`; it begins with the first draw of 100 the experiment started with). `run.py` analyses each stratum in that order until `--target` repositories (default 300, so 100 per stratum) have succeeded: the stratum's sample is the shortest prefix of its draw order with 100 successes. A repository that fails is thus replaced by the next one in the draw order, and the run waits for slow ones, so that the sample doesn't depend on which finish first. Replacing failures still favours repositories that the tool can analyse, mostly smaller ones: report how many were tried and failed per stratum (`run.py` prints it at the end, `runs.csv` has every repository). A repository that no longer exists, has no Java code before 2020 or can't be cloned is excluded; it isn't part of the population studied.
 
-`--part K/N` splits the sample over N machines: each takes the repositories at positions K, K + N, ... of every stratum, reserves included, so a repository that is replaced is replaced from the same part. Each machine writes its own `runs.csv`; combine them afterwards.
+**Running.** Several repositories run at once, one process each (`--jobs N`, default 6): the largest needed ones first, so that the last don't run alone; as soon as one ends, the next starts. One repository's commits are analysed one after another, on one core. When a stratum's needed repositories are all running, `--extras` (default 2) more of it run ahead in draw order, so that a late failure finds its replacement running or done; one that finishes beyond the sample is an extra, and one still running when its stratum is complete is stopped. There is no limit on time or commits by default (`--hours`, `--max-commits`). Ctrl-C stops every job; restart `run.py` to resume: finished repositories aren't run again (`--again` does that), and `--retry` gives the failures of an earlier run one more try (only the pattern detection if only it failed, on `pairs/` shrunk to what it reads).
 
-`runs.csv` records what happened to each repository and the commit it was cloned at, as soon as it ends: `done`, `no_clones`, `out_of_memory`, `timeout`, `failed`, `all_commits_skipped` (NiCad failed at every commit, so nothing was analysed), or one of the last three with `patterns_` in front if the pattern detection had the problem. A finished repository isn't run again, whatever its status; `--retry` also runs those that didn't end as `done` or `no_clones` again, for example with more `--memory` and fewer `--jobs`. If only the pattern detection failed, only it runs again, on the saved `ccg_data.xml`; results from before `pairs/` kept only the pairs looked up are shrunk to those first, with the same patterns. Clones and results are in `experiments/data/`, which isn't in Git.
+**Memory.** Each repository gets at most `--memory GB` (default 12), without swap, so that a job that needs more is stopped instead of slowing down the machine (systemd, `systemd-run --user`; without it there is no limit, and on a cluster the scheduler's applies). Java gets three quarters of it. A job short of memory keeps what it can: `clone_evo.py` stops before the next commit once it holds three quarters of it (`--stop-at-memory`) and keeps the commits analysed until then. If the job is still killed, or the pattern detection runs out of memory, the repository is analysed again on only its first commits (`--first`): one fewer than it got through, or half as many after the pattern detection, until it fits. Such a repository counts as succeeded, with part of its history.
+
+**`runs.csv`** records what happened to each repository reached, as soon as it ends: its `order`; whether it is in the `sample` (`yes`, `extra`, `excluded`; `yes` already for the repositories a stratum still needs); its status (`done`, `no_clones`, `out_of_memory`, `timeout`, `failed`, `all_commits_skipped`, these with `patterns_` in front if the pattern detection had the problem, or why it was excluded); `analysed_commits` and, if that is not all, why it `stopped` (`memory`: clone_evo stopped itself; `patterns_memory`: rerun on fewer commits after the pattern detection ran out of memory); and `report` if only the report (`patterns.html`) failed, which for hundreds of thousands of pairs can run out of memory alone: the results (`pairs.csv`, `periods.csv`) were written whole before it, so the repository counts as done. `rq1.py` counts the succeeded repositories of the sample. Clones and results are in `experiments/data/`, which isn't in Git (`CLONE_EVO_DATA` puts them elsewhere, with `runs.csv` next to them).
+
+`--part K/N` splits the sample over N machines: each takes the repositories at positions K, K + N, ... of every stratum, so its replacements come from its own part; give each its share of `--target`. Each machine writes its own `runs.csv`; combine them afterwards.
 
 ## Limitations
 
@@ -230,7 +235,7 @@ run.sh              OmniCCG, then the pattern detection, then the report
 clone_evo.py        runs OmniCCG on a fresh clone of the repository; runs NiCad on changed files only; saves its pairs
 patterns/           the Rascal project
   src/Patterns.rsc        entry point: runs the detections, prints them, writes the report
-  src/Genealogy.rsc       reads ccg_data.xml; matches copies; writes patterns.html from report.html
+  src/Genealogy.rsc       reads lineages.xml (else ccg_data.xml); matches copies; writes patterns.html from report.html
   src/Pairs.rsc           reads pairs/; follows clone pairs, also across lineages
   src/Code.rsc            tokens and edits: what changed, and whether two edits are the same
   src/Commits.rsc         commits.tsv; large commits
@@ -242,8 +247,9 @@ patterns/           the Rascal project
   test/, test.sh          the tests of the pattern detection (test/Fixtures.rsc: small example histories)
   report.html             the report's template
   pom.xml                 Maven setup for the Rascal project
-experiments/        sampling, running and analysing many repositories; calibration/ of the "same edit" test
-tests/              tests of clone_evo.py and experiments/run.py
+experiments/        sample.py: the draw order; run.py and schedule.py: running it until the target;
+                    rq1.py: RQ1; calibration/ of the "same edit" test
+tests/              tests of clone_evo.py and experiments/
 select_repos.py     selects candidate repositories with GitHub's GraphQL API
 bruno_script.js     selects candidate repositories with GitHub's REST API (runs inside Bruno)
 *.jsonl, repos_combined.json    the selected repositories

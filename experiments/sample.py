@@ -5,9 +5,15 @@
 
 The list is split into three equally large strata by the number of commits it
 gives for each repository (its field commits_2017_2019, which counts from 2016).
-SAMPLE_SIZE repositories are drawn at random, as evenly over the strata as they
-divide (the first strata get one more), then as many reserves per stratum.
-The same SEED always gives the same sample.
+Each stratum gets a random draw order over all of its repositories (order).
+run.py analyses them in that order until PER_STRATUM have succeeded; the first
+PER_STRATUM are "selected", the rest "reserve".
+
+The order begins with the first draw the experiment started with (FIRST_SAMPLE
+repositories as evenly over the strata as they divide, the first strata one
+more, and as many reserves), so that it stays as it was; the rest of each
+stratum follows in a random order of its own. The same SEED always gives the
+same order.
 """
 import csv
 import json
@@ -15,7 +21,8 @@ import random
 from pathlib import Path
 
 SEED = 2026
-SAMPLE_SIZE = 100
+FIRST_SAMPLE = 100
+PER_STRATUM = 100
 STRATA = ["small", "medium", "large"]
 HERE = Path(__file__).resolve().parent
 
@@ -28,13 +35,17 @@ def strata(repos):
 
 
 def draw(repos):
+    """Every repository, by stratum, in its stratum's draw order."""
     chooser = random.Random(SEED)
     rows = []
     for n, (name, group) in enumerate(strata(repos).items()):
-        size = SAMPLE_SIZE // len(STRATA) + (n < SAMPLE_SIZE % len(STRATA))
-        for i, repo in enumerate(chooser.sample(group, 2 * size)):
+        size = FIRST_SAMPLE // len(STRATA) + (n < FIRST_SAMPLE % len(STRATA))
+        first = chooser.sample(group, 2 * size)
+        drawn = {repo["full_name"] for repo in first}
+        rest = [repo for repo in group if repo["full_name"] not in drawn]
+        for i, repo in enumerate(first + random.Random(f"{SEED}-{name}").sample(rest, len(rest))):
             rows.append({"repo": repo["full_name"], "url": repo["html_url"], "stratum": name,
-                         "role": "selected" if i < size else "reserve", "order": i + 1,
+                         "role": "selected" if i < PER_STRATUM else "reserve", "order": i + 1,
                          "created": repo["year"], "listed_commits_2016_2019": repo["commits_2017_2019"]})
     return rows
 
@@ -46,7 +57,7 @@ def main():
         writer = csv.DictWriter(f, fieldnames=rows[0])
         writer.writeheader()
         writer.writerows(rows)
-    print(f"{sum(r['role'] == 'selected' for r in rows)} repositories (and as many reserves) in experiments/sample.csv")
+    print(f"{len(rows)} repositories in experiments/sample.csv, {PER_STRATUM} per stratum selected")
 
 
 if __name__ == "__main__":

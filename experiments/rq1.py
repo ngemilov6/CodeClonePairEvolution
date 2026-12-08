@@ -3,7 +3,8 @@
 
     .venv/bin/python experiments/rq1.py [--results DIR] [--out DIR]
 
-Reads pairs.csv of every finished repository in experiments/data/results/ and writes
+Reads pairs.csv of every finished repository of the sample (runs.csv) in
+experiments/data/results/ and writes
 to experiments/rq1/:
     rq1.csv                 per outcome: pairs, pooled share, median and quartiles over repositories
     rq1_repositories.csv    per repository: its pairs per outcome
@@ -36,19 +37,34 @@ BLUE, INK, MUTED, GRID = "#257de0", "#191919", "#666666", "#e7e7e7"
 RAMP = LinearSegmentedColormap.from_list("blue", ["#ffffff", "#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e"])
 
 
-def read(results: Path) -> dict:
-    """Per finished repository, the number of pairs per outcome."""
+def in_sample(runs: Path):
+    """The repositories of the sample that succeeded (run.py's runs.csv), or None
+    for a runs.csv from before it said which are in the sample: then all count."""
+    if not runs.exists():
+        return None
+    with runs.open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows or "sample" not in rows[0]:
+        return None
+    return {r["repo"] for r in rows if r["sample"] == "yes" and r["status"] == "done"}
+
+
+def read(results: Path, sample) -> dict:
+    """Per finished repository (of `sample`, unless None), the number of pairs per outcome."""
     counts = {}
     for file in sorted(results.glob("*/pairs.csv")):
         run = file.parent / "run.json"
         if not run.exists() or json.loads(run.read_text())["status"] != "done":
             continue  # a run that failed or is still going
+        repo = json.loads(run.read_text())["repo"]
+        if sample is not None and repo not in sample:
+            continue  # an extra: analysed beyond the sample
         with file.open(newline="") as f:
             count = Counter(row["outcome"] for row in csv.DictReader(f))
         unknown = set(count) - set(OUTCOMES) - {"not_followed"}
         if unknown:
             raise SystemExit(f"{file}: unknown outcomes {unknown}")
-        counts[json.loads(run.read_text())["repo"]] = count
+        counts[repo] = count
     return counts
 
 
@@ -167,7 +183,7 @@ def main() -> None:
     parser.add_argument("--results", type=Path, default=HERE / "data" / "results")
     parser.add_argument("--out", type=Path, default=HERE / "rq1")
     args = parser.parse_args()
-    counts = read(args.results)
+    counts = read(args.results, in_sample(args.results.parent.parent / "runs.csv"))
     if not sum(followed(c) for c in counts.values()):
         raise SystemExit(f"No finished repositories with clone pairs in {args.results}")
     args.out.mkdir(parents=True, exist_ok=True)

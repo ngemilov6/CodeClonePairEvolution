@@ -2,11 +2,13 @@
 
     .venv/bin/python -m unittest discover -s tests
 """
+import json
 import os
 import random
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -16,6 +18,8 @@ sys.path.insert(0, str(ROOT / "experiments"))
 
 import clone_evo  # noqa: E402
 import run  # noqa: E402
+import sample  # noqa: E402
+import schedule  # noqa: E402
 from unittest import mock  # noqa: E402
 
 core = clone_evo.omniccg.core
@@ -51,6 +55,34 @@ def shape(classes):
 def lineages_shape(lineages):
     return [[(v.nr, v.hash, v.evolution_pattern, v.change_pattern, shape([v.cloneclass])) for v in l.versions]
             for l in lineages]
+
+
+class Sample(unittest.TestCase):
+    """The draw order covers the whole population, and begins with the draw the experiment started with."""
+
+    def repos(self):
+        by_year = json.loads((ROOT / "repos_combined.json").read_text())
+        return [r for repos in by_year.values() for r in repos]
+
+    def test_the_first_draw_is_kept(self):
+        chooser, first = random.Random(sample.SEED), set()  # the first draw: 100 and as many reserves
+        for n, (name, group) in enumerate(sample.strata(self.repos()).items()):
+            size = 100 // 3 + (n < 100 % 3)
+            first |= {(r["full_name"], name, i + 1) for i, r in enumerate(chooser.sample(group, 2 * size))}
+        self.assertEqual(len(first), 200)
+        self.assertTrue(first <= {(r["repo"], r["stratum"], r["order"]) for r in sample.draw(self.repos())})
+
+    def test_every_repository_once_in_order(self):
+        rows = sample.draw(self.repos())
+        self.assertEqual(len(rows), 2365)
+        self.assertEqual(len({r["repo"] for r in rows}), 2365)
+        for stratum in ("small", "medium", "large"):
+            orders = [r["order"] for r in rows if r["stratum"] == stratum]
+            self.assertEqual(orders, list(range(1, len(orders) + 1)))
+            self.assertEqual(sum(r["role"] == "selected" for r in rows if r["stratum"] == stratum), 100)
+
+    def test_the_same_seed_gives_the_same_order(self):
+        self.assertEqual(sample.draw(self.repos()), sample.draw(self.repos()))
 
 
 class Tokens(unittest.TestCase):
@@ -115,27 +147,241 @@ class Cloning(unittest.TestCase):
     def test_a_dropped_connection_is_a_network_failure(self):
         self.assertEqual(run.clone_failure("error: RPC failed; curl 56 Connection reset by peer\nfatal: early EOF"), "network")
 
-    def rows(self):
-        return [{"repo": name, "stratum": "s", "role": role, "url": ""}
-                for name, role in (("a/one", "selected"), ("a/two", "selected"), ("a/three", "reserve"), ("a/four", "reserve"))]
+class RQ1Sample(unittest.TestCase):
+    """RQ1 counts the repositories of the sample: not the extras, nor the failures."""
 
-    def test_a_network_failure_is_not_replaced(self):
-        status = {"a/one": "planned", "a/two": "clone_failed", "a/three": "planned", "a/four": "planned"}
-        with mock.patch.object(run, "clone", lambda row: {"repo": row["repo"], "stratum": "s", "status": status[row["repo"]]}):
-            chosen, replaced, failed = run.choose(self.rows(), None, mock.Mock(map=map))
-        self.assertEqual([p["repo"] for p in chosen], ["a/one"])
-        self.assertEqual([p["repo"] for p in failed], ["a/two"])
-        self.assertEqual(replaced, [])
+    def test_the_sample_is_the_successes_marked_yes(self):
+        import rq1
+        with tempfile.TemporaryDirectory() as d:
+            runs = Path(d) / "runs.csv"
+            runs.write_text("repo,status,sample\na/1,done,yes\na/2,done,extra\na/3,failed,yes\nb/1,done,yes\n")
+            self.assertEqual(rq1.in_sample(runs), {"a/1", "b/1"})
+            runs.write_text("repo,status\na/1,done\na/2,failed\n")  # from before the sample column: no choice
+            self.assertIsNone(rq1.in_sample(runs))
+            self.assertIsNone(rq1.in_sample(Path(d) / "none.csv"))
 
-    def test_an_unavailable_repository_is_replaced_by_the_next_reserve(self):
-        status = {"a/one": "planned", "a/two": "unavailable", "a/three": "planned", "a/four": "planned"}
-        with mock.patch.object(run, "clone", lambda row: {"repo": row["repo"], "stratum": "s", "status": status[row["repo"]]}):
-            chosen, replaced, failed = run.choose(self.rows(), None, mock.Mock(map=map))
-        self.assertEqual([p["repo"] for p in chosen], ["a/one", "a/three"])
-        self.assertEqual([p["repo"] for p in replaced], ["a/two"])
+    def test_only_the_sample_is_read(self):
+        import rq1
+        with tempfile.TemporaryDirectory() as d:
+            for repo in ("a/1", "a/2"):
+                out = Path(d) / run.folder(repo)
+                out.mkdir()
+                (out / "run.json").write_text(json.dumps({"repo": repo, "status": "done"}))
+                (out / "pairs.csv").write_text("outcome\nunchanged\nboilerplate\n")
+            self.assertEqual(set(rq1.read(Path(d), {"a/1"})), {"a/1"})
+            self.assertEqual(set(rq1.read(Path(d), None)), {"a/1", "a/2"})
+
+
+class Classify(unittest.TestCase):
+    """What a job's outcome means for its repository."""
+
+    def test_outcomes(self):
+        for run_, meaning in (({"status": "done", "analysed_commits": 10}, ("success", None)),
+                              ({"status": "no_clones", "analysed_commits": 3}, ("success", None)),
+                              ({"status": "no_clones", "analysed_commits": 0}, ("failure", None)),  # stopped before any commit
+                              ({"status": "out_of_memory", "analysed_commits": 10}, ("rerun", 9)),
+                              ({"status": "out_of_memory", "analysed_commits": 1}, ("failure", None)),
+                              ({"status": "patterns_out_of_memory", "analysed_commits": 10}, ("rerun", 5)),
+                              ({"status": "patterns_out_of_memory", "analysed_commits": 1}, ("failure", None)),
+                              ({"status": "unavailable"}, ("excluded", None)),
+                              ({"status": "no_java_before_2020"}, ("excluded", None)),
+                              ({"status": "clone_failed"}, ("excluded", None)),
+                              ({"status": "stopped"}, ("stopped", None)),
+                              ({"status": "failed", "analysed_commits": 4}, ("failure", None)),
+                              ({"status": "patterns_failed", "analysed_commits": 4}, ("failure", None))):
+            self.assertEqual(run.classify(run_), meaning, run_)
+
+
+class Experiment(unittest.TestCase):
+    """run.py analyses repositories in draw order until each stratum has its successes."""
+
+    def rows(self, strata=("a", "b"), count=4):
+        return [{"repo": f"{s}/{o}", "url": "", "stratum": s, "role": "selected" if o <= 2 else "reserve", "order": str(o)}
+                for s in strata for o in range(1, count + 1)]
+
+    def args(self, **changes):
+        return mock.Mock(**{"target": 4, "extras": 1, "jobs": 2, "hours": None, "memory": 0, "max_commits": None,
+                            "retry": False, "again": False, **changes})
+
+    def experiment(self, rows, args, analyse, clone=None):
+        """Run it with fake cloning and analysis in a scratch data folder; the rows of runs.csv by repository."""
+        def fake_clone(row):
+            return {"repo": row["repo"], "stratum": row["stratum"], "role": row["role"], "status": "planned",
+                    "commits": 10, "java_files": int(row["order"])}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(run, "DATA", Path(d) / "data"), \
+                mock.patch.object(run, "RUNS", Path(d) / "runs.csv"), mock.patch.object(run, "clone", clone or fake_clone), \
+                mock.patch.object(run, "analyse", analyse), mock.patch("builtins.print"):
+            self.prepare(Path(d) / "data")
+            run.run_experiment(rows, args)
+            with (Path(d) / "runs.csv").open() as f:
+                return {r["repo"]: r for r in run.csv.DictReader(f)}
+
+    def prepare(self, data):  # finished results from before, if a test sets them
+        for repo, result in getattr(self, "before", {}).items():
+            (data / "results" / run.folder(repo)).mkdir(parents=True)
+            (data / "results" / run.folder(repo) / "run.json").write_text(json.dumps(result))
+
+    def test_the_summary_counts_per_stratum(self):
+        s = [cand(1, "success"), cand(2, "failure"), cand(3, "excluded"), cand(4, "success"), cand(5, "success")]
+        self.assertEqual(run.summary({"s": s}, 2),
+                         [{"stratum": "s", "sample": 3, "succeeded": 2, "failed": 1, "excluded": 1, "extras": 1}])
+
+    def test_failures_are_replaced_in_draw_order(self):
+        def analyse(plan, *args, **options):
+            return {**plan, "status": "failed" if plan["repo"] == "a/2" else "done", "analysed_commits": 10}
+        rows = self.experiment(self.rows(), self.args(), analyse)
+        self.assertEqual({r for r, row in rows.items() if row["sample"] == "yes"}, {"a/1", "a/2", "a/3", "b/1", "b/2"})
+        self.assertTrue(all(row["sample"] == "extra" for r, row in rows.items() if row["sample"] != "yes" and row["status"] == "done"))
+
+    def test_unavailable_and_unclonable_repositories_are_excluded(self):
+        def clone(row):
+            status = {"a/1": "unavailable", "a/2": "clone_failed"}.get(row["repo"], "planned")
+            return {"repo": row["repo"], "stratum": row["stratum"], "role": row["role"], "status": status, "commits": 10, "java_files": 1}
+        rows = self.experiment(self.rows(("a",)), self.args(target=1, extras=0),
+                               lambda plan, *a, **o: {**plan, "status": "done", "analysed_commits": 10}, clone)
+        self.assertEqual({r: row["sample"] for r, row in rows.items() if row["sample"]}, {"a/1": "excluded", "a/2": "excluded", "a/3": "yes"})
+
+    def test_a_pattern_memory_failure_reruns_on_half_the_commits(self):
+        calls = []
+
+        def analyse(plan, hours, memory, max_commits, only_patterns=False, first=None, reason=""):
+            calls.append((plan["repo"], first, reason))
+            if plan["repo"] == "a/1" and first is None:
+                return {**plan, "status": "patterns_out_of_memory", "analysed_commits": 10}
+            return {**plan, "status": "done", "analysed_commits": first or 10, "stopped": reason}
+        rows = self.experiment(self.rows(), self.args(target=2, extras=0), analyse)
+        self.assertEqual([c for c in calls if c[0] == "a/1"], [("a/1", None, ""), ("a/1", 5, "patterns_memory")])
+        self.assertEqual((rows["a/1"]["sample"], rows["a/1"]["stopped"], rows["a/1"]["analysed_commits"]), ("yes", "patterns_memory", "5"))
+
+    def test_a_restart_runs_nothing_finished_again(self):
+        self.before = {"a/1": {"repo": "a/1", "status": "done", "analysed_commits": 10},
+                       "a/2": {"repo": "a/2", "status": "done", "analysed_commits": 10}}
+        calls = []
+
+        def analyse(plan, *args, **options):
+            calls.append(plan["repo"])
+            return {**plan, "status": "done", "analysed_commits": 10}
+        self.experiment(self.rows(), self.args(extras=0), analyse)
+        self.assertEqual(sorted(calls), ["b/1", "b/2"])
+
+    def test_an_extra_stopped_by_the_run_is_not_a_failure(self):
+        import threading
+        stop = threading.Event()
+
+        def analyse(plan, *args, **options):
+            if plan["repo"] == "a/2":  # an extra, still running when its stratum completes
+                stop.wait(5)
+                return {**plan, "status": "stopped"}
+            time.sleep(0.2)
+            return {**plan, "status": "done", "analysed_commits": 10}
+        stopped = []
+
+        def stop_jobs(repos=None):
+            stopped.extend(repos or [])
+            stop.set()
+        with mock.patch.object(run, "stop_jobs", stop_jobs):
+            rows = self.experiment(self.rows(("a",), 3), self.args(target=1, extras=1), analyse)
+        self.assertEqual(stopped, ["a/2"])
+        self.assertEqual(rows["a/1"]["sample"], "yes")
+        self.assertNotIn(rows["a/2"]["status"], ("failed", "failure"))
+        self.assertNotEqual(rows["a/2"]["sample"], "yes")
+
+
+class Analyse(unittest.TestCase):
+    """One job: OmniCCG, then the pattern detection, as processes of their own."""
+
+    def analyse(self, d, first=None, reason="", stop=False):
+        commands = []
+
+        def limited(command, seconds, log, repo=None, **options):
+            commands.append(command)
+            out = Path(d) / "results" / "a__b"
+            if "clone_evo.py" in " ".join(map(str, command)):
+                (out / "commits.tsv").write_text("nr\tcommit\n" + "".join(f"{i}\tc{i}\n" for i in range(first or 10)))
+                (out / "ccg_data.xml").write_text("<lineages></lineages>")
+                return (-9, 1) if stop else (0, 1)
+            (out / "pairs.csv").write_text("x")
+            (out / "patterns.html").write_text("x")
+            return 0, 1
+        with mock.patch.object(run, "DATA", Path(d)), mock.patch.object(run, "limited", limited):
+            if stop:
+                run.STOPPED.add("a/b")
+            try:
+                return run.analyse({"repo": "a/b"}, None, 8, None, first=first, reason=reason), commands
+            finally:
+                run.STOPPED.discard("a/b")
+
+    def test_a_rerun_on_the_first_commits_says_why(self):
+        with tempfile.TemporaryDirectory() as d:
+            result, commands = self.analyse(d, first=5, reason="patterns_memory")
+            self.assertEqual((result["status"], result["analysed_commits"], result["stopped"]), ("done", 5, "patterns_memory"))
+            self.assertIn("--first", commands[0])
+            self.assertEqual(commands[0][commands[0].index("--first") + 1], "5")
+            self.assertEqual(commands[0][commands[0].index("--stop-at-memory") + 1], "6")  # 75% of 8 GB
+            self.assertTrue((Path(d) / "results" / "a__b" / "run.json").exists())
+
+    def test_a_job_stopped_by_the_run_leaves_no_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            result, _ = self.analyse(d, stop=True)
+            self.assertEqual(result["status"], "stopped")
+            self.assertFalse((Path(d) / "results" / "a__b").exists())  # not even its partial results
+
+    def patterns(self, d, write_results, before=False):
+        """analyse() whose pattern detection runs out of memory, after writing its results or not."""
+        out = Path(d) / "results" / "a__b"
+
+        def limited(command, seconds, log, repo=None, **options):
+            if "clone_evo.py" in " ".join(map(str, command)):
+                if before:  # results of an earlier attempt, which must not count
+                    (out / "pairs.csv").write_text("old")
+                    (out / "periods.csv").write_text("old")
+                (out / "commits.tsv").write_text("nr\tcommit\n1\tc1\n")
+                (out / "ccg_data.xml").write_text("<lineages></lineages>")
+                return 0, 1
+            if write_results:
+                (out / "pairs.csv").write_text("pair\n1\n")
+                (out / "periods.csv").write_text("pair\n1\n")
+                log.write("Clone pairs: 1 in 1 clone lineages\n")
+            log.write('Exception in thread "main" java.lang.OutOfMemoryError: Java heap space\n')
+            log.flush()
+            return 1, 1
+        with mock.patch.object(run, "DATA", Path(d)), mock.patch.object(run, "limited", limited):
+            return run.analyse({"repo": "a/b"}, None, 8, None)
+
+    def test_only_the_report_failed_the_results_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = self.patterns(d, write_results=True)
+        self.assertEqual((result["status"], result["report"]), ("done", "patterns_out_of_memory"))
+
+    def test_results_of_an_earlier_attempt_do_not_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = self.patterns(d, write_results=False, before=True)
+            self.assertEqual(result["status"], "patterns_out_of_memory")
+            self.assertFalse((Path(d) / "results" / "a__b" / "pairs.csv").exists())
+
+    def test_without_a_job_of_its_own_clone_evo_does_not_watch_memory(self):
+        # without systemd the job is in its user's cgroup, whose memory says nothing about the job
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(run.shutil, "which", lambda name: None):
+            _, commands = self.analyse(d)
+        self.assertNotIn("--stop-at-memory", commands[0])
 
 
 class Limits(unittest.TestCase):
+    def test_stop_jobs_kills_registered_process_groups(self):
+        import threading
+        result = []
+        with tempfile.TemporaryFile() as log:
+            job = threading.Thread(target=lambda: result.append(run.limited(["sleep", "60"], None, log)))
+            job.start()
+            for _ in range(100):  # until it has started
+                if run.RUNNING:
+                    break
+                time.sleep(0.05)
+            run.stop_jobs()
+            job.join(10)
+        self.assertFalse(job.is_alive())
+        self.assertEqual(result[0][0], -9)
+
     def test_a_job_runs_inside_a_memory_limit(self):
         with mock.patch.object(run.shutil, "which", lambda name: "/usr/bin/systemd-run"):
             self.assertEqual(run.memory_limited(["java", "-jar", "x.jar"], 8),
@@ -190,6 +436,66 @@ class AfterOmniCCG(unittest.TestCase):
     def test_a_failed_omniccg_is_a_failure(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(run.omniccg_status(1, self.results(d, 10, 0, False)), "failed")
+
+
+def cand(order, state, size=0, planned=True, stratum="s"):
+    return schedule.Candidate(f"{stratum}/{order}", stratum, order, state, size, planned)
+
+
+def orders(candidates):
+    return [x.order for x in candidates]
+
+
+class DrawOrder(unittest.TestCase):
+    """Per stratum, the sample is the shortest prefix of the draw order with `target` successes."""
+
+    def test_needed_is_the_prefix_whose_successes_and_unfinished_reach_the_target(self):
+        s = [cand(1, "success"), cand(2, "failure"), cand(3, "new"), cand(4, "excluded"), cand(5, "new"), cand(6, "new")]
+        self.assertEqual(orders(schedule.needed(s, 2)), [1, 2, 3])
+        self.assertEqual(orders(schedule.needed(s, 3)), [1, 2, 3, 5])
+
+    def test_the_sample_is_known_when_all_of_it_finished(self):
+        s = [cand(1, "success"), cand(2, "failure"), cand(3, "success"), cand(4, "new")]
+        self.assertEqual(orders(schedule.sample(s, 2)), [1, 2, 3])
+        s[1].state = "running"
+        self.assertIsNone(schedule.sample(s, 2))
+
+    def test_a_stratum_with_too_few_repositories_ends_with_what_it_has(self):
+        s = [cand(1, "success"), cand(2, "excluded"), cand(3, "failure")]
+        self.assertEqual(orders(schedule.sample(s, 5)), [1, 3])
+        self.assertTrue(schedule.complete({"s": s}, 5))
+
+    def test_extras_are_the_next_ones_that_did_not_fail(self):
+        s = [cand(1, "running"), cand(2, "failure"), cand(3, "excluded"), cand(4, "success"), cand(5, "new"), cand(6, "new")]
+        self.assertEqual(orders(schedule.extras(s, 1, 2)), [4, 5])
+
+    def test_needed_ones_start_largest_first_over_all_strata(self):
+        strata = {"a": [cand(1, "new", 10, stratum="a"), cand(2, "new", 30, stratum="a"), cand(3, "new", 99, stratum="a")],
+                  "b": [cand(1, "new", 20, stratum="b"), cand(2, "new", 5, stratum="b")]}
+        self.assertEqual([x.repo for x in schedule.to_start(strata, 2, 1, 3)], ["a/2", "b/1", "a/1"])  # no extra yet
+        self.assertEqual([x.repo for x in schedule.to_start(strata, 2, 1, 9)], ["a/2", "b/1", "a/1", "b/2", "a/3"])
+
+    def test_extras_start_in_draw_order_up_to_their_count(self):
+        s = [cand(1, "running"), cand(2, "new", 1), cand(3, "new", 99), cand(4, "new")]
+        self.assertEqual(orders(schedule.to_start({"s": s}, 1, 2, 5)), [2, 3])
+        s[1].state = "running"
+        self.assertEqual(orders(schedule.to_start({"s": s}, 1, 2, 5)), [3])
+
+    def test_unplanned_ones_are_planned_before_they_start(self):
+        s = [cand(1, "new", planned=False), cand(2, "new", planned=False), cand(3, "new", planned=False)]
+        self.assertEqual(orders(schedule.to_plan({"s": s}, 1, 1)), [1, 2])
+        self.assertEqual(schedule.to_start({"s": s}, 1, 1, 5), [])
+
+    def test_a_complete_stratum_starts_nothing_and_stops_its_extras(self):
+        s = [cand(1, "success"), cand(2, "running"), cand(3, "new")]
+        self.assertEqual(schedule.to_start({"s": s}, 1, 2, 5), [])
+        self.assertEqual(orders(schedule.to_stop({"s": s}, 1)), [2])
+
+    def test_the_run_is_complete_when_every_stratum_is(self):
+        a, b = [cand(1, "success", stratum="a")], [cand(1, "running", stratum="b")]
+        self.assertFalse(schedule.complete({"a": a, "b": b}, 1))
+        b[0].state = "success"
+        self.assertTrue(schedule.complete({"a": a, "b": b}, 1))
 
 
 class Scheduling(unittest.TestCase):
@@ -275,24 +581,91 @@ class RetryPatterns(unittest.TestCase):
             self.assertEqual((out / "pairs" / "c1.tsv").read_text(), "")  # only the pairs looked up are kept
 
 
-class EndOfOmniCCG(unittest.TestCase):
-    def test_a_failed_metrics_report_keeps_the_genealogy(self):
-        def failing(xml_text, *args):
-            raise clone_evo.ET.ParseError("out of memory: line 1, column 0")
+def some_lineages():
+    """Three lineages, as OmniCCG makes them, with several versions per commit."""
+    lineages = []
+    for nrs in ([1, 1, 2], [3], [2, 2, 2, 5, 5, 6]):
+        lineage = core.Lineage()
+        for i, nr in enumerate(nrs):
+            lineage.versions.append(core.CloneVersion(clone_classes([[["A.java", 1, 5, "f", i], ["B.java", 1, 5, "f", nr]]])[0],
+                                                      f"c{nr}", nr, "Same", "Consistent"))
+        lineages.append(lineage)
+    return lineages
 
-        with mock.patch.object(clone_evo.omniccg.core, "generate_detailed_report", failing), \
-                mock.patch.object(clone_evo.omniccg.core, "build_genealogy_xml", None):
-            clone_evo.survive_the_end()
-            with mock.patch("builtins.print"):
-                report = clone_evo.omniccg.core.generate_detailed_report("<lineages/>", 3, [])
-            self.assertEqual(clone_evo.ET.fromstring(report).tag, "metrics")
-            self.assertIsNone(clone_evo.omniccg.core.build_genealogy_xml("<lineages/>", report))
 
-    def test_a_working_metrics_report_is_kept(self):
-        with mock.patch.object(clone_evo.omniccg.core, "generate_detailed_report", lambda *a: "<metrics>x</metrics>"), \
-                mock.patch.object(clone_evo.omniccg.core, "build_genealogy_xml", None):
-            clone_evo.survive_the_end()
-            self.assertEqual(clone_evo.omniccg.core.generate_detailed_report("<lineages/>", 3, []), "<metrics>x</metrics>")
+class EndOfARun(unittest.TestCase):
+    """clone_evo.py writes the end of a run itself, piece by piece: OmniCCG builds
+    the whole genealogy as one text and parses it again (guava ran out of memory there)."""
+    DENSITY = [(1, 12.5, 3.25), (2, 0.1, 1 / 3), (6, 0, 0)]
+
+    def test_the_genealogy_is_omniccgs_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            clone_evo.write_genealogy(some_lineages(), Path(d) / "ours.xml")
+            core.WriteLineageFile(None, some_lineages(), str(Path(d) / "theirs.xml"))
+            self.assertEqual((Path(d) / "ours.xml").read_bytes(), (Path(d) / "theirs.xml").read_bytes())
+
+    def test_the_metrics_are_omniccgs(self):
+        from omniccg.metrics import generate_detailed_report
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            clone_evo.write_genealogy(some_lineages(), out / "ccg_data.xml")
+            clone_evo.write_metrics(out, 6, self.DENSITY)
+            self.assertEqual((out / "ccg_metrics.xml").read_text(encoding="utf-8"),
+                             generate_detailed_report((out / "ccg_data.xml").read_text(encoding="utf-8"), 6, self.DENSITY))
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["ccg_data.xml", "ccg_metrics.xml"])
+
+    def test_failed_metrics_leave_an_empty_report(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch("builtins.print"):
+            clone_evo.write_metrics(Path(d), 6, self.DENSITY)  # no ccg_data.xml to read
+            self.assertEqual((Path(d) / "ccg_metrics.xml").read_text(), "<metrics></metrics>")
+
+    def genealogy(self, d, lineages):
+        history = Path(d) / "githistory.txt"
+        history.write_text("c6 2019-01-06\nc5 2019-01-05\n\nc3 2019-01-03\nc2 2019-01-02\nc1 2019-01-01")
+        state = core.State(p_lin_data=lineages, p_dens_data=list(self.DENSITY))
+        return mock.Mock(state=state, history=str(history))
+
+    def test_finish_writes_what_omniccg_and_the_pattern_detection_need(self):
+        from omniccg.metrics import generate_detailed_report
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "out"
+            self.assertTrue(clone_evo.finish(out, self.genealogy(d, some_lineages()), None))
+            core.WriteLineageFile(None, some_lineages(), str(Path(d) / "theirs.xml"))
+            self.assertEqual((out / "ccg_data.xml").read_bytes(), (Path(d) / "theirs.xml").read_bytes())
+            self.assertEqual((out / "ccg_metrics.xml").read_text(encoding="utf-8"),  # 5 commits in the history
+                             generate_detailed_report((Path(d) / "theirs.xml").read_text(encoding="utf-8"), 5, self.DENSITY))
+            self.assertTrue((out / "lineages.xml").exists())
+
+    def test_without_lineages_there_is_no_genealogy(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "out"
+            self.assertFalse(clone_evo.finish(out, self.genealogy(d, []), None))
+            self.assertFalse((out / "ccg_data.xml").exists())
+
+
+class MemoryLimit(unittest.TestCase):
+    """clone_evo stops before its job's memory limit, so that the commits analysed until then still give a result."""
+
+    def test_the_jobs_anonymous_memory_is_read_from_its_cgroup(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc, cgroups = Path(d) / "proc", Path(d) / "cgroup"
+            (proc / "self").mkdir(parents=True)
+            (proc / "self" / "cgroup").write_text("0::/user.slice/run-p1.scope\n")
+            (cgroups / "user.slice" / "run-p1.scope").mkdir(parents=True)
+            (cgroups / "user.slice" / "run-p1.scope" / "memory.stat").write_text("anon 12345\nfile 999999\n")
+            self.assertEqual(clone_evo.memory_in_use(proc, cgroups), 12345)
+
+    def test_without_a_cgroup_its_own_memory(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertGreater(clone_evo.memory_in_use(Path(d), Path(d)), 10 * 2**20)  # this Python holds more than 10 MB
+
+    def test_above_the_limit_the_analysis_stops(self):
+        with self.assertRaises(clone_evo.StopAnalysis) as stop:
+            clone_evo.check_memory(100, 7, "abc", used=lambda: 101)
+        self.assertEqual((stop.exception.nr, stop.exception.commit, stop.exception.used, stop.exception.limit),
+                         (7, "abc", 101, 100))
+        clone_evo.check_memory(100, 7, "abc", used=lambda: 100)  # not above it: on
+        clone_evo.check_memory(None, 7, "abc", used=lambda: 10**12)  # no limit
 
 
 class RememberedByContent(unittest.TestCase):
@@ -519,16 +892,9 @@ class LastVersionsPerCommit(unittest.TestCase):
             self.assertEqual((out / "ccg_data.xml").read_text(), genealogy)  # OmniCCG's own stays as it is
 
     def test_as_omniccg_writes_its_genealogy(self):
-        lineages = []
-        for nrs in ([1, 1, 2], [3], [2, 2, 2, 5, 5, 6]):
-            lineage = core.Lineage()
-            for i, nr in enumerate(nrs):
-                lineage.versions.append(core.CloneVersion(clone_classes([[["A.java", 1, 5, "f", i], ["B.java", 1, 5, "f", nr]]])[0],
-                                                          f"c{nr}", nr, "Same", "Consistent"))
-            lineages.append(lineage)
         with tempfile.TemporaryDirectory() as d:
             out = Path(d)
-            core.WriteLineageFile(None, lineages, str(out / "ccg_data.xml"))
+            core.WriteLineageFile(None, some_lineages(), str(out / "ccg_data.xml"))
             clone_evo.last_versions_per_commit(out)
             kept = [[(v.get("nr"), v.find("class/source").get("hash")) for v in lineage]
                     for lineage in clone_evo.ET.parse(out / "lineages.xml").getroot()]
