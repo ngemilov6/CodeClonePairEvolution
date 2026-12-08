@@ -943,6 +943,24 @@ def speed_up() -> None:
     omniccg.core.PrepareSourceCode = SourceCopy()
 
 
+def keep_links() -> None:
+    """Copy the clone into OmniCCG's workspace with its symbolic links as links,
+    as git checks them out. OmniCCG's copy follows them, and stops at one whose
+    target isn't in the repository, such as Android's links to other repositories."""
+    original = omniccg.core.SetupRepo
+
+    def setup(ctx):
+        if not ctx.settings.local_path:
+            return original(ctx)
+        dest = Path(ctx.paths.repo_dir)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            omniccg.core.safe_rmtree(dest)
+        shutil.copytree(ctx.settings.local_path, dest, symlinks=True)
+
+    omniccg.core.SetupRepo = setup
+
+
 def accept_any_encoding() -> None:
     """Let OmniCCG read files that aren't UTF-8 when it looks up method names."""
     def tolerant(file, mode="r", **options):
@@ -1074,6 +1092,7 @@ def main() -> int:
     limit_history(args.first, args.last)
     genealogy = detect_clones(out, args.rename, int(args.stop_at_memory * 2**30) if args.stop_at_memory else None)
     speed_up()
+    keep_links()
     accept_any_encoding()
     quiet_end()
     for old in ("ccg_data.xml", "ccg_metrics.xml", "lineages.xml", "stopped.txt"):  # don't leave a previous run's behind

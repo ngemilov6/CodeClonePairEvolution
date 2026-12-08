@@ -1067,6 +1067,26 @@ class SourceCopyAsOmniCCG(unittest.TestCase):
                 self.assertEqual(self.tree(ours.paths.prod_data_dir), self.tree(theirs.paths.prod_data_dir), c)
 
 
+class LinksKept(unittest.TestCase):
+    """OmniCCG's copy of the clone keeps symbolic links as links, also ones that lead nowhere."""
+
+    def test_a_link_that_leads_nowhere_does_not_stop_the_copy(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(core, "SetupRepo", core.SetupRepo):
+            source = Path(d) / "source"
+            (source / "src").mkdir(parents=True)
+            (source / "src" / "A.java").write_text("class A {}")
+            os.symlink("../../../native/B.h", source / "src" / "B.h")  # to another repository, as in Android
+            os.symlink("A.java", source / "src" / "C.java")
+            ctx = context(repo_dir=Path(d) / "workspace" / "repo")
+            ctx.settings.local_path = str(source)
+            clone_evo.keep_links()
+            core.SetupRepo(ctx)
+            copy = Path(d) / "workspace" / "repo" / "src"
+            self.assertEqual(os.readlink(copy / "B.h"), "../../../native/B.h")
+            self.assertEqual(os.readlink(copy / "C.java"), "A.java")
+            self.assertEqual((copy / "A.java").read_text(), "class A {}")
+
+
 class SourceCopyLeavesOut(unittest.TestCase):
     def test_test_and_generated_code_is_not_copied(self):
         with tempfile.TemporaryDirectory() as d:
