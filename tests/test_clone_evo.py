@@ -691,6 +691,16 @@ class EndOfARun(unittest.TestCase):
             clone_evo.write_metrics(Path(d), 6, self.DENSITY)  # no ccg_data.xml to read
             self.assertEqual((Path(d) / "ccg_metrics.xml").read_text(), "<metrics></metrics>")
 
+    def test_the_report_takes_at_most_the_memory_the_job_has_left(self):
+        """Else the kernel kills it for the job's memory, and systemd ends the whole job with it."""
+        with tempfile.TemporaryDirectory() as d, mock.patch("builtins.print") as printed, \
+                mock.patch.object(clone_evo, "memory_left", return_value=clone_evo.HEADROOM + 2**20):
+            out = Path(d)
+            clone_evo.write_genealogy(some_lineages(), out / "ccg_data.xml")
+            clone_evo.write_metrics(out, 6, self.DENSITY)
+            self.assertEqual((out / "ccg_metrics.xml").read_text(), "<metrics></metrics>")
+            self.assertIn("MemoryError", printed.call_args.args[0])
+
     def genealogy(self, d, lineages):
         history = Path(d) / "githistory.txt"
         history.write_text("c6 2019-01-06\nc5 2019-01-05\n\nc3 2019-01-03\nc2 2019-01-02\nc1 2019-01-01")
@@ -730,6 +740,20 @@ class MemoryLimit(unittest.TestCase):
     def test_without_a_cgroup_its_own_memory(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertGreater(clone_evo.memory_in_use(Path(d), Path(d)), 10 * 2**20)  # this Python holds more than 10 MB
+
+    def test_the_memory_the_job_has_left(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc, cgroups = Path(d) / "proc", Path(d) / "cgroup"
+            (proc / "self").mkdir(parents=True)
+            (proc / "self" / "cgroup").write_text("0::/user.slice/run-p1.scope\n")
+            job = cgroups / "user.slice" / "run-p1.scope"
+            job.mkdir(parents=True)
+            (job / "memory.stat").write_text(f"anon {6 * 2**30}\nfile 999999\n")
+            (job / "memory.max").write_text(f"{8 * 2**30}\n")
+            self.assertEqual(clone_evo.memory_left(proc, cgroups), 2 * 2**30)
+            (job / "memory.max").write_text("max\n")
+            self.assertIsNone(clone_evo.memory_left(proc, cgroups))  # no limit
+            self.assertIsNone(clone_evo.memory_left(Path(d), Path(d)))  # no cgroup
 
     def test_above_the_limit_the_analysis_stops(self):
         with self.assertRaises(clone_evo.StopAnalysis) as stop:

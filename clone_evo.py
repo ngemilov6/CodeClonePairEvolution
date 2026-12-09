@@ -275,17 +275,35 @@ def deep_stack() -> None:
     resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
 
 
+def job_cgroup(proc, cgroups) -> Path:
+    """The folder of this process's cgroup (a job of run.py has one of its own)."""
+    group = re.search(r"^0::(.*)$", (proc / "self" / "cgroup").read_text(), re.M).group(1).strip()
+    return cgroups / group.lstrip("/")
+
+
+def anonymous_memory(cgroup: Path) -> int:
+    return int(re.search(r"^anon (\d+)$", (cgroup / "memory.stat").read_text(), re.M).group(1))
+
+
 def memory_in_use(proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")) -> int:
     """Bytes of memory this job holds that can't be given back: the anonymous
-    memory of its cgroup (this process and NiCad's; a job of run.py has a
-    cgroup of its own), not the files the kernel caches for it. Without a
-    cgroup, the most this process has held."""
+    memory of its cgroup (this process and NiCad's), not the files the kernel
+    caches for it. Without a cgroup, the most this process has held."""
     try:
-        group = re.search(r"^0::(.*)$", (proc / "self" / "cgroup").read_text(), re.M).group(1).strip()
-        stat = (cgroups / group.lstrip("/") / "memory.stat").read_text()
-        return int(re.search(r"^anon (\d+)$", stat, re.M).group(1))
+        return anonymous_memory(job_cgroup(proc, cgroups))
     except (OSError, AttributeError, ValueError):
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
+def memory_left(proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+    """Bytes this job may still take before its memory limit (memory.max of its
+    cgroup less its anonymous memory), or None if it has no limit."""
+    try:
+        cgroup = job_cgroup(proc, cgroups)
+        limit = (cgroup / "memory.max").read_text().strip()
+        return None if limit == "max" else int(limit) - anonymous_memory(cgroup)
+    except (OSError, AttributeError, ValueError):
+        return None
 
 
 class StopAnalysis(Exception):
@@ -994,13 +1012,19 @@ def write_genealogy(lineages: list, path: Path) -> None:
         f.write("</lineages>\n")
 
 
+# Of a job's memory, kept free when a process of its own may take the rest: the
+# kernel counts more for the job than its processes' memory.
+HEADROOM = 128 * 2**20
+
 METRICS = """
-import json, sys
+import json, resource, sys
 from pathlib import Path
 try:  # the first process to be killed if memory runs out, not the analysis
     Path("/proc/self/oom_score_adj").write_text("1000")
 except OSError:
     pass
+if int(sys.argv[4]):  # at most this much memory: running out is then a MemoryError, not a kill
+    resource.setrlimit(resource.RLIMIT_AS, (int(sys.argv[4]), int(sys.argv[4])))
 from omniccg.metrics import generate_detailed_report
 out, commits, density = Path(sys.argv[1]), int(sys.argv[2]), json.loads(Path(sys.argv[3]).read_text())
 report = generate_detailed_report((out / "ccg_data.xml").read_text(encoding="utf-8"), commits, [tuple(d) for d in density])
@@ -1010,13 +1034,17 @@ report = generate_detailed_report((out / "ccg_data.xml").read_text(encoding="utf
 
 def write_metrics(out: Path, commits: int, density: list) -> None:
     """OmniCCG's metrics report (ccg_metrics.xml) of out/ccg_data.xml, in a
-    process of its own: it parses the whole genealogy, and if that runs out of
-    memory it is the one to be killed. If it fails, ccg_metrics.xml is left
-    empty; nothing else uses it. commits: OmniCCG's number of commits (the last
-    version number), density: its density per commit."""
+    process of its own: it parses the whole genealogy, and may take only the
+    memory the job has left. If the kernel killed it for the job's memory,
+    systemd would end the whole job with it (DefaultOOMPolicy=stop). If it
+    fails, ccg_metrics.xml is left empty; nothing else uses it. commits:
+    OmniCCG's number of commits (the last version number), density: its
+    density per commit."""
     densities, report = out / "density.json", out / "ccg_metrics.xml.writing"
     densities.write_text(json.dumps(density))
-    done = subprocess.run([sys.executable, "-c", METRICS, str(out), str(commits), str(densities)],
+    left = memory_left()
+    limit = 0 if left is None else max(left - HEADROOM, 1)
+    done = subprocess.run([sys.executable, "-c", METRICS, str(out), str(commits), str(densities), str(limit)],
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
     densities.unlink()
     if done.returncode == 0 and report.exists():
