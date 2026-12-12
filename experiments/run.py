@@ -2,7 +2,7 @@
 """Run the tool on the repositories in sample.csv.
 
     .venv/bin/python experiments/run.py --plan       only clone and count the first ones, and estimate the time
-    .venv/bin/python experiments/run.py              analyse until 300 have succeeded, 100 per stratum
+    .venv/bin/python experiments/run.py              analyse until 309 have succeeded, 103 per stratum
     .venv/bin/python experiments/run.py --jobs 15 --memory 8 --retry
     .venv/bin/python experiments/run.py --target 3   one per stratum, to try it out
     .venv/bin/python experiments/run.py --only owner/name ...
@@ -188,8 +188,8 @@ def outcome(code, failure, log: Path = None) -> str:
         return "out_of_memory"
     if code == "timeout":
         return "timeout"
-    if log and "java.lang.OutOfMemoryError" in tail(log):
-        return "out_of_memory"
+    if log and any(words in tail(log) for words in ("java.lang.OutOfMemoryError", 'Java("OutOfMemoryError"')):
+        return "out_of_memory"  # in Java's words, or Rascal's when it ran out inside a library function
     return failure
 
 
@@ -560,8 +560,8 @@ def main() -> int:
                         help="memory limit per repository, without swap (default: 12; 0: none)")
     parser.add_argument("--max-commits", type=int, metavar="N",
                         help="analyse at most the newest N main-line commits before 2020 (default: all)")
-    parser.add_argument("--target", type=int, default=300,
-                        help="successful repositories to reach, as evenly over the strata as they divide (default: 300)")
+    parser.add_argument("--target", type=int, default=307,
+                        help="successful repositories to reach, as evenly over the strata as they divide, rounded up (default: 307, so 103 per stratum)")
     parser.add_argument("--extras", type=int, default=2,
                         help="repositories per stratum run ahead of need, in draw order (default: 2)")
     parser.add_argument("--only", nargs="+", metavar="OWNER/NAME", help="only these, without a target or replacements")

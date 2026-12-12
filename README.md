@@ -198,13 +198,13 @@ If the code of all these pairs would make the page larger than 25 MB, it's left 
 ```bash
 python3 experiments/sample.py               # the draw order of every repository per size stratum (fixed seed)
 .venv/bin/python experiments/run.py --plan  # clone the first ones, count the commits, estimate the time
-.venv/bin/python experiments/run.py --jobs 15 --memory 8   # analyse until 300 succeeded; restart it to resume
+.venv/bin/python experiments/run.py --jobs 15 --memory 8   # analyse until 309 succeeded; restart it to resume
 .venv/bin/python experiments/run.py --target 3   # one per stratum, to try it out
 .venv/bin/python experiments/run.py --part 1/2   # only half of them; --part 2/2 on a second machine
 .venv/bin/python experiments/rq1.py         # RQ1: tables and figures in experiments/rq1/
 ```
 
-**The sample.** `repos_combined.json` (2,365 repositories) is split into three equally large strata by number of commits, and each stratum gets a random draw order over all its repositories (`order` in `sample.csv`; it begins with the first draw of 100 the experiment started with). `run.py` analyses each stratum in that order until `--target` repositories (default 300, so 100 per stratum) have succeeded: the stratum's sample is the shortest prefix of its draw order with 100 successes. A repository that fails is thus replaced by the next one in the draw order, and the run waits for slow ones, so that the sample doesn't depend on which finish first. Replacing failures still favours repositories that the tool can analyse, mostly smaller ones: report how many were tried and failed per stratum (`run.py` prints it at the end, `runs.csv` has every repository). A repository that no longer exists, has no Java code before 2020 or can't be cloned is excluded; it isn't part of the population studied.
+**The sample.** The population studied is the 1,515 repositories of `repos_combined.json` (2,365, from the GitHub search) with at least 90% Java code (`new_filter.csv`, which also gives each one's Java percentage and size). It is split into three equally large strata (terciles) by number of commits in 2016–2019: 200–648, 650–1,557 and 1,559 or more, 505 repositories each. Each stratum has a random draw order (`order` in `sample.csv`) that keeps the one the experiment began with (terciles of all 2,365), so that its results count: repositories that were in the same stratum then keep that order, and the 41 that were in a neighbouring one are put in at random places. `run.py` analyses each stratum in that order until `--target` repositories (default 307, as Cochran's formula gives for 95% confidence and a 5% margin of error on 1,515 repositories, rounded up to 103 per stratum) have succeeded: the stratum's sample is the shortest prefix of its draw order with 103 successes. A repository that fails is thus replaced by the next one in the draw order, and the run waits for slow ones, so that the sample doesn't depend on which finish first. Replacing failures still favours repositories that the tool can analyse, mostly smaller ones: report how many were tried and failed per stratum (`run.py` prints it at the end, `runs.csv` has every repository). A repository that no longer exists, has no Java code before 2020 or can't be cloned is excluded; it isn't part of the population studied.
 
 **Running.** Several repositories run at once, one process each (`--jobs N`, default 6): the largest needed ones first, so that the last don't run alone; as soon as one ends, the next starts. One repository's commits are analysed one after another, on one core. When a stratum's needed repositories are all running, `--extras` (default 2) more of it run ahead in draw order, so that a late failure finds its replacement running or done; one that finishes beyond the sample is an extra, and one still running when its stratum is complete is stopped. There is no limit on time or commits by default (`--hours`, `--max-commits`). Ctrl-C stops every job; restart `run.py` to resume: finished repositories aren't run again (`--again` does that), and `--retry` gives the failures of an earlier run one more try (only the pattern detection if only it failed, on `pairs/` shrunk to what it reads).
 
@@ -253,6 +253,7 @@ tests/              tests of clone_evo.py and experiments/
 select_repos.py     selects candidate repositories with GitHub's GraphQL API
 bruno_script.js     selects candidate repositories with GitHub's REST API (runs inside Bruno)
 *.jsonl, repos_combined.json    the selected repositories
+new_filter.csv      the population studied: the repositories with at least 90% Java code, with their Java percentage and size
 ```
 
 To run the Rascal part by hand: `cd patterns && java -jar ../rascal-shell-stable.jar Patterns <results-folder>`.

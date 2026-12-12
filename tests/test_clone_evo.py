@@ -58,28 +58,45 @@ def lineages_shape(lineages):
 
 
 class Sample(unittest.TestCase):
-    """The draw order covers the whole population, and begins with the draw the experiment started with."""
+    """The draw order covers the population studied, in terciles, and keeps the draw the experiment began with."""
 
     def repos(self):
         by_year = json.loads((ROOT / "repos_combined.json").read_text())
         return [r for repos in by_year.values() for r in repos]
 
     def test_the_first_draw_is_kept(self):
-        chooser, first = random.Random(sample.SEED), set()  # the first draw: 100 and as many reserves
-        for n, (name, group) in enumerate(sample.strata(self.repos()).items()):
-            size = 100 // 3 + (n < 100 % 3)
-            first |= {(r["full_name"], name, i + 1) for i, r in enumerate(chooser.sample(group, 2 * size))}
-        self.assertEqual(len(first), 200)
-        self.assertTrue(first <= {(r["repo"], r["stratum"], r["order"]) for r in sample.draw(self.repos())})
-
-    def test_every_repository_once_in_order(self):
+        chooser = random.Random(sample.SEED)
         rows = sample.draw(self.repos())
-        self.assertEqual(len(rows), 2365)
-        self.assertEqual(len({r["repo"] for r in rows}), 2365)
+        stratum = {r["repo"]: r["stratum"] for r in rows}
+        for n, (name, group) in enumerate(sample.strata(self.repos()).items()):  # the strata of all 2,365
+            size = 100 // 3 + (n < 100 % 3)
+            first = [r["full_name"] for r in chooser.sample(group, 2 * size) if stratum.get(r["full_name"]) == name]
+            stayed = {r["full_name"] for r in group}
+            order = [r["repo"] for r in sorted(rows, key=lambda r: r["order"]) if r["stratum"] == name]
+            self.assertEqual([x for x in order if x in stayed][:len(first)], first)  # first among those that stayed
+
+    def test_repositories_that_stay_in_their_stratum_keep_their_order(self):
+        before = sample.old_draw(self.repos())
+        rows = sample.draw(self.repos())
+        for name in sample.STRATA:
+            order = [r["repo"] for r in sorted(rows, key=lambda r: r["order"]) if r["stratum"] == name]
+            old = [r["full_name"] for r in before[name]]
+            self.assertEqual([x for x in order if x in set(old)], [x for x in old if x in set(order)])
+
+    def test_every_repository_of_the_population_once_in_order(self):
+        rows = sample.draw(self.repos())
+        self.assertEqual(len(self.repos()), 2365)
+        self.assertEqual(len(rows), 1515)
+        self.assertEqual({r["repo"].lower() for r in rows}, sample.studied())
+        commits = {}
         for stratum in ("small", "medium", "large"):
-            orders = [r["order"] for r in rows if r["stratum"] == stratum]
-            self.assertEqual(orders, list(range(1, len(orders) + 1)))
-            self.assertEqual(sum(r["role"] == "selected" for r in rows if r["stratum"] == stratum), 100)
+            mine = [r for r in rows if r["stratum"] == stratum]
+            self.assertEqual(len(mine), 505)
+            self.assertEqual(sorted(r["order"] for r in mine), list(range(1, 506)))
+            self.assertEqual(sum(r["role"] == "selected" for r in mine), 103)
+            commits[stratum] = [r["listed_commits_2016_2019"] for r in mine]
+        self.assertLessEqual(max(commits["small"]), min(commits["medium"]))
+        self.assertLessEqual(max(commits["medium"]), min(commits["large"]))
 
     def test_the_same_seed_gives_the_same_order(self):
         self.assertEqual(sample.draw(self.repos()), sample.draw(self.repos()))
@@ -481,6 +498,14 @@ class Limits(unittest.TestCase):
             self.assertEqual(run.outcome(1, "failed", log), "out_of_memory")
             log.write_text("rascal\nsome other error\n")
             self.assertEqual(run.outcome(1, "failed", log), "failed")
+
+    def test_java_out_of_heap_inside_a_rascal_function_ran_out_of_memory(self):
+        """Rascal reports it as its own exception (alkacon/opencms-core on xd1)."""
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "log.txt"
+            log.write_text('Exception in thread "main" org.rascalmpl.exceptions.Throw: |std:///String.rsc|:582,0: '
+                           'Java("OutOfMemoryError","Java heap space")\n\tat org.rascalmpl.exceptions.Throw.<init>(Throw.java:51)\n')
+            self.assertEqual(run.outcome(1, "failed", log), "out_of_memory")
 
 
 class AfterOmniCCG(unittest.TestCase):

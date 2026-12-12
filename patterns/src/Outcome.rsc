@@ -46,9 +46,27 @@ public list[str] COLUMNS = ["pair", "lineage", "lineages", "key_a", "key_b", "fi
                      "separate_changes", "separate_unseen", "propagated", "propagations", "independent_changes",
                      "together_changes", "together_same_edit", "together_in_large_commits", "cosmetic_changes", "late_propagations",
                      "similarity_first", "similarity_last", "same_file", "same_directory", "identical_last", "reaches_end",
-                     "late_propagation", "divergence", "divergence_once", "stopped_being_clones", "boilerplate", "outcome"];
+                     "late_propagation", "divergence", "divergence_once", "stopped_being_clones", "boilerplate", "outcome",
+                     "type_first", "type_last"];
 
 int bit(bool b) = b ? 1 : 0;
+
+// The clone type of the two copies (Roy and Cordy): 1 if they have the same
+// tokens, 2 if they do once names, literals and primitive types are replaced
+// (Code.rsc's normalized), else 3. 0 if their tokens are unknown and their code differs.
+int cloneType(PairVersion v) {
+    if (v.tokensA == [] || v.tokensB == [])
+        return v.a.hash == v.b.hash ? 1 : 0;
+    if (v.tokensA == v.tokensB)
+        return 1;
+    return normalized(v.tokensA) == normalized(v.tokensB) ? 2 : 3;
+}
+
+// The clone type when NiCad first reports the pair (type_first) and when it last
+// does (type_last); 0 if it never does in the versions followed.
+int typeFirst(PairHistory h) = typeAt([v | v <- h.versions, v.clone]);
+int typeLast(PairHistory h) = typeAt(reverse([v | v <- h.versions, v.clone]));
+int typeAt(list[PairVersion] reported) = reported == [] ? 0 : cloneType(reported[0]);
 
 // One row of pairs.csv. pair: the row's number; large: the large commits;
 // maxNr: the number of the last analysed commit.
@@ -78,7 +96,7 @@ list[value] row(int pair, PairHistory h, set[str] large, int maxNr, list[Period]
             begin.clone ? begin.similarity : 0, end.clone ? end.similarity : 0,
             bit(end.a.file == end.b.file), bit(directory(end.a.file) == directory(end.b.file)), bit(identical(end)),
             bit(reachesEnd(h)), bit(has(ps, "late_propagation")), bit(has(ps, "divergence")), bit(isDivergence(h, 1)),
-            bit(stoppedBeingClones(h)), bit(has(ps, "boilerplate")), outcomeOf(h, ps)];
+            bit(stoppedBeingClones(h)), bit(has(ps, "boilerplate")), outcomeOf(h, ps), typeFirst(h), typeLast(h)];
 }
 
 // periodsOf: each pair's periods, in the order of pairs.

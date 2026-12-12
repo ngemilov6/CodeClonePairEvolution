@@ -1,0 +1,94 @@
+% The study's pipeline: from the GitHub search to RQ1.
+% \input{figures/pipeline} inside a figure* environment. Needs in the preamble:
+%   \usepackage{tikz}
+%   \usetikzlibrary{shapes.geometric, arrows.meta, positioning, fit, backgrounds, shadows, calc}
+%
+% Counts. TODO: \nSample is the target; update it to the succeeded repositories in
+% runs.csv when the run ends.
+\providecommand\nCandidates{1,515}
+\providecommand\nSample{309}
+
+\definecolor{pipeInk}{HTML}{191919}
+\definecolor{pipeBox}{HTML}{F2F2F2}
+\definecolor{pipeEdge}{HTML}{7F7F7F}
+\definecolor{pipeBadge}{HTML}{1F3864}
+\definecolor{pipeOrange}{HTML}{FBE3D6}\definecolor{pipeOrangeEdge}{HTML}{E07B39}
+\definecolor{pipeGreen}{HTML}{DFF2D8}\definecolor{pipeGreenEdge}{HTML}{4E9A3A}
+\definecolor{pipeBlue}{HTML}{DCEBFA}\definecolor{pipeBlueEdge}{HTML}{4A86C5}
+\definecolor{pipePurple}{HTML}{F1E1FA}\definecolor{pipePurpleEdge}{HTML}{9B59C6}
+% the report's pattern colours
+\definecolor{pipeLP}{HTML}{F5A142}\definecolor{pipeDiv}{HTML}{4A86C5}\definecolor{pipeBP}{HTML}{3FB8AF}
+
+\begin{tikzpicture}[
+    font=\sffamily\footnotesize, text=pipeInk, every node/.append style={align=flush center}, node distance=6mm and 7mm,
+    >={Stealth[length=2mm]}, line width=0.6pt,
+    step/.style={draw=pipeEdge, fill=pipeBox, rounded corners=2pt, align=flush center,
+                 minimum height=11mm, inner sep=4pt, text width=#1},
+    step/.default=24mm,
+    store/.style={cylinder, shape border rotate=90, aspect=0.22, draw=pipeEdge,
+                  fill=white, align=flush center, minimum height=14mm, text width=16mm},
+    doc/.style={draw=pipeEdge, fill=white, align=flush center, inner sep=4pt, text width=#1,
+                minimum height=12mm, double copy shadow={shadow xshift=-1.2mm,
+                shadow yshift=-1.2mm, draw=pipeEdge, fill=white}},
+    doc/.default=26mm,
+    rule/.style={draw=#1Edge, fill=#1, rounded corners=7pt, align=flush center,
+                 inner sep=4pt, text width=30mm},
+    pattern/.style={draw=#1!80!black, fill=#1!22, rounded corners=2pt, align=flush center,
+                    text width=24mm, minimum height=6.5mm, inner sep=2pt},
+    badge/.style={circle, fill=pipeBadge, text=white, font=\sffamily\scriptsize\bfseries,
+                  inner sep=0pt, minimum size=4.2mm},
+    side/.style={->, dashed, draw=#1Edge},
+    frame/.style={draw=pipeEdge, dashed, rounded corners=4pt, inner sep=3.5mm},
+    framelabel/.style={anchor=north east, font=\sffamily\scriptsize\itshape, text=pipeEdge},
+]
+
+% ---------------------------------------------------------------- 1-3: repositories
+\node[store, text width=12mm] (github) {GitHub};
+\node[step=26mm, right=11mm of github] (cand)
+    {Candidate repositories\\\textbf{(\nCandidates)}};
+\node[step=26mm, right=of cand] (sample)
+    {Stratified sample\\\textbf{(\nSample{} repositories)}};
+\node[step=22mm, right=11mm of sample] (nicad) {NiCad\\clone pairs};
+\node[step=22mm, right=of nicad] (omni) {OmniCCG\\clone genealogy};
+
+\node[rule=pipeOrange, above=12mm of $(github.east)!0.5!(cand.west)$] (criteria)
+    {Selection criteria\\\scriptsize(language, stars, activity)};
+
+\draw[->] (github) -- (cand);
+\draw[->] (cand) -- (sample);
+\draw[->] (sample) -- (nicad);
+\draw[->] (nicad) -- (omni);
+\draw[side=pipeOrange] (criteria.south) -- ($(github.east)!0.5!(cand.west)$);
+
+\begin{scope}[on background layer]
+  \node[frame, fit=(nicad)(omni), inner ysep=5mm] (frame1) {};
+\end{scope}
+\node[framelabel] at (frame1.north east) {for each repository};
+
+\node[badge] at (github.north west) {1};
+\node[badge] at (sample.north west) {2};
+\node[badge] at (nicad.north west) {3};
+
+% ---------------------------------------------------------------- 4, 5: clone pairs
+\node[pattern=pipeDiv, below=27mm of sample] (div) {Divergence};
+\node[pattern=pipeLP, above=2mm of div] (lp) {Late propagation};
+\node[pattern=pipeBP, below=2mm of div] (bp) {Boiler-plating};
+\node[step=24mm, left=10mm of div] (follow) {Clone pair\\histories};
+\node[step=24mm, right=10mm of div] (periods) {Pattern periods\\and outcomes};
+\node[doc=24mm, right=11mm of periods, fill=pipeBox] (rq1)
+    {\textbf{RQ1: prevalence}\\\textbf{of the patterns}};
+
+\foreach \p in {lp, div, bp} \draw[->] (follow.east) -- (\p.west);
+\foreach \p in {lp, div, bp} \draw[->] (\p.east) -- (periods.west);
+\draw[->] (periods) -- (rq1);
+\draw[->] (omni.south) -- ++(0,-8mm) -| (follow.north);
+
+\begin{scope}[on background layer]
+  \node[frame, fit=(follow)(lp)(bp)(periods), inner ysep=5mm] (frame2) {};
+\end{scope}
+\node[framelabel] at (frame2.north east) {for each clone pair};
+
+\node[badge] at (follow.north west) {4};
+\node[badge] at (rq1.north east) {5};
+
+\end{tikzpicture}

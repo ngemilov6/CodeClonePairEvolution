@@ -7,6 +7,7 @@ module Patterns
 //
 //   java -jar rascal-shell-stable.jar Patterns <results-folder>   (run from patterns/)
 import IO;
+import Exception;
 import List;
 import Set;
 import String;
@@ -36,7 +37,28 @@ map[str, value] historyJson(int pair, PairHistory h, list[Period] ps, str ending
 list[int] divergenceCommits(PairHistory h, list[Period] ps)
     = [h.versions[s + 1].version.nr | s <- periodSteps(ps, "divergence", independentSteps(h))];
 
-int main(list[str] args) {
+// Java running out of its heap inside a library function reaches main as Rascal's
+// Java("OutOfMemoryError", ...), which run.py doesn't take for running out of
+// memory, so it wouldn't try again on fewer commits: say it as Java itself does.
+int main(list[str] args) = whenOutOfMemory(int () { return detectPatterns(args); }, void (str line) { println(line); });
+
+// The result of work(), or 3 if Java ran out of its heap inside it, after saying
+// so in Java's own words.
+int whenOutOfMemory(int () work, void (str) say) {
+    try {
+        return work();
+    }
+    catch Java("OutOfMemoryError", str message): {
+        say("java.lang.OutOfMemoryError: <message>");
+        return 3;
+    }
+    catch Java("OutOfMemoryError", str message, _): {
+        say("java.lang.OutOfMemoryError: <message>");
+        return 3;
+    }
+}
+
+int detectPatterns(list[str] args) {
     if (size(args) != 1) {
         println("usage: Patterns RESULTS_FOLDER  (the folder with ccg_data.xml)");
         return 2;

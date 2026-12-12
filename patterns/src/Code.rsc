@@ -34,6 +34,17 @@ set[str] KEYWORDS = {"abstract", "assert", "boolean", "break", "byte", "case", "
 
 bool isIdentifier(str t) = /^[A-Za-z_$][A-Za-z0-9_$]*$/ := t && t notin KEYWORDS;
 
+set[str] PRIMITIVE_TYPES = {"boolean", "byte", "char", "short", "int", "long", "float", "double"};
+
+// A literal stays one token: a string or character, a number, true, false or null.
+bool isLiteral(str t) = /^["'0-9]/ := t || /^\.[0-9]/ := t || t in {"true", "false", "null"};
+
+// The tokens with each identifier, literal and primitive type replaced by a
+// placeholder: two copies that agree then differ at most as a Type-2 clone pair
+// does, in names, literals and types (Roy and Cordy).
+list[str] normalized(list[str] ts)
+    = [isIdentifier(t) ? "$name" : isLiteral(t) ? "$literal" : t in PRIMITIVE_TYPES ? "$type" : t | t <- ts];
+
 // The tokens of the wanted copies, by file and code hash.
 map[tuple[str file, str hash], list[str]] readTokens(loc results, set[tuple[str, str]] wanted) {
     map[tuple[str file, str hash], list[str]] tokens = ();

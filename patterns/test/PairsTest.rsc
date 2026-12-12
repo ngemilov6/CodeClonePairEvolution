@@ -140,6 +140,18 @@ int main(list[str] args) {
   check("pairs.csv: a joint same edit", fb["together_changes"] == 1 && fb["together_same_edit"] == 1 && fb["together_in_large_commits"] == 0);
   fc = fields(p1(cos));
   check("pairs.csv: pair, lineages, ending, cosmetic changes", fc["pair"] == 7 && fc["lineages"] == "0" && fc["ending"] == "alive" && fc["cosmetic_changes"] == 1);
+  // clone types (Roy and Cordy), when NiCad first reports the pair and when it last does
+  value typeOf(str a, str b) = fields(p1([ab(1, a, b), ab(2, a, b)]))["type_first"];
+  check("type 1: the same tokens", typeOf("x = 1 ;", "x = 1 ;") == 1);
+  check("type 2: other names", typeOf("x = f ( a ) ;", "y = g ( b ) ;") == 2);
+  check("type 2: other literals", typeOf("s = \"a\" + 1 ;", "s = \"b\" + 2.5 ;") == 2);
+  check("type 2: another primitive type", typeOf("int x = 1 ;", "long x = 1 ;") == 2);
+  check("type 3: a statement more", typeOf("x = 1 ;", "x = 1 ; log ( ) ;") == 3);
+  check("type 3: another operator", typeOf("x = a + b ;", "x = a - b ;") == 3);
+  drift = [ab(1, A0, B0), ab(2, A1, B0)];
+  check("types: type 2 first, type 3 at the end", fields(p1(drift))["type_first"] == 2 && fields(p1(drift))["type_last"] == 3);
+  dLate = allClones(drift); dLate["c1"] = apart(A0, B0);
+  check("types: from the first version where NiCad reports the pair", fields(hs(drift, dLate)[0])["type_first"] == 3);
   shown = asJSON(pairJson(p1(cos), ()));
   check("report: a change of layout is not shown as a change", size(findAll(shown, "\"changed\":true")) == 1 && size(findAll(shown, "\"changed\":false")) == 5);
   check("code.tsv: the code is the last field", codeField("d/A.java\t12\t[\"x\",\";\"]\t\"x;\"") == "\"x;\"");
