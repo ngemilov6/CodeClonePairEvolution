@@ -13,8 +13,10 @@ import Boilerplate;
 import Divergence;
 import Periods;
 import Code;
+import Commits;
 
-// The first that applies, the most specific first. A pair seen in only one
+// The first that applies: the patterns first (late propagation, divergence,
+// boiler-plating), then how the history ends, then what is left. A pair seen in only one
 // version could not show any evolution.
 str outcome(PairHistory h, set[str] large) = outcomeOf(h, periods(h, large, false, MIN_SEPARATE_CHANGES));
 
@@ -28,12 +30,16 @@ str outcomeOf(PairHistory h, list[Period] ps) {
         return "late_propagation";
     if (has(ps, "divergence"))
         return "divergence";
+    // Kept in step by hand for a while: not hidden by a stray separate change
+    // elsewhere, or by the copies drifting apart later.
+    if (has(ps, "boilerplate"))
+        return "boilerplate";
+    // An ending, not a pattern; before inconsistent_only, because a separate
+    // change is usually what ends the clone pair.
     if (stoppedBeingClones(h))
         return "stopped_being_clones";
     if (separateSteps(h) != [])
         return "inconsistent_only";
-    if (has(ps, "boilerplate"))
-        return "boilerplate";
     // One copy changed, but only while the two were not a clone pair.
     if (any(s <- steps(h), changedA(h, s) != changedB(h, s)))
         return "other";
@@ -103,4 +109,35 @@ list[value] row(int pair, PairHistory h, set[str] large, int maxNr, list[Period]
 void writePairs(loc results, list[PairHistory] pairs, set[str] large, int maxNr, list[list[Period]] periodsOf) {
     lines = [intercalate(",", COLUMNS)] + [intercalate(",", [csvField(v) | v <- row(i, pairs[i], large, maxNr, periodsOf[i])]) | i <- [0..size(pairs)]];
     writeFile(results + "pairs.csv", intercalate("\n", lines) + "\n");
+}
+
+// clone_commits.csv: per analysed commit, how many followed pairs changed in it
+// (a step to a version of that commit changes either copy), how many of them
+// together (both copies) and how many separately (one copy, while the two were
+// a clone pair: separateSteps). Commits where no pair changed have zeros.
+public list[str] CLONE_COMMIT_COLUMNS = ["nr", "commit", "pairs_changed", "pairs_changed_together", "pairs_changed_separately"];
+
+list[list[value]] cloneCommitRows(list[CommitInfo] analysed, list[PairHistory] pairs) {
+    map[int, int] changed = (), together = (), separately = ();
+    for (h <- pairs) {
+        separate = toSet(separateSteps(h));
+        for (s <- steps(h)) {
+            // Not in the for's condition: there || would succeed twice when both changed.
+            bool a = changedA(h, s), b = changedB(h, s);
+            if (!a && !b)
+                continue;
+            nr = h.versions[s + 1].version.nr;
+            changed[nr] = (changed[nr] ? 0) + 1;
+            if (a && b)
+                together[nr] = (together[nr] ? 0) + 1;
+            if (s in separate)
+                separately[nr] = (separately[nr] ? 0) + 1;
+        }
+    }
+    return [[c.nr, c.commit, changed[c.nr] ? 0, together[c.nr] ? 0, separately[c.nr] ? 0] | c <- analysed];
+}
+
+void writeCloneCommits(loc results, list[CommitInfo] analysed, list[PairHistory] pairs) {
+    lines = [intercalate(",", CLONE_COMMIT_COLUMNS)] + [intercalate(",", [csvField(v) | v <- r]) | r <- cloneCommitRows(analysed, pairs)];
+    writeFile(results + "clone_commits.csv", intercalate("\n", lines) + "\n");
 }

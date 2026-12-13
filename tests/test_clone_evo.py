@@ -2,6 +2,8 @@
 
     .venv/bin/python -m unittest discover -s tests
 """
+import argparse
+import csv
 import json
 import os
 import random
@@ -677,6 +679,96 @@ class RetryPatterns(unittest.TestCase):
             self.assertTrue((out / "log.txt").read_text().startswith("OmniCCG's log"))
             self.assertEqual((out / "pairs" / "c1.tsv").read_text(), "")  # only the pairs looked up are kept
 
+
+class PatternsAgain(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        d = Path(self.dir.name)
+        self.patches = [mock.patch.object(run, "DATA", d / "data"), mock.patch.object(run, "RUNS", d / "runs.csv"),
+                        mock.patch("builtins.print")]
+        for p in self.patches:
+            p.start()
+        self.out = d / "data" / "results" / "a__b"
+        (self.out / "pairs").mkdir(parents=True)
+        (self.out / "ccg_data.xml").write_text("<lineages></lineages>")
+        (self.out / "pairs.csv").write_text("old pairs")
+        (self.out / "log.txt").write_text("")
+        (self.out / "run.json").write_text(run.json.dumps({"repo": "a/b", "status": "done", "analysed_commits": 7,
+                                                          "stopped": "patterns_memory", "patterns_seconds": 40,
+                                                          "omniccg_seconds": 99, "rule": clone_evo.RULE}))
+        row = {f: "" for f in run.RUN_FIELDS}
+        with (d / "runs.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=run.RUN_FIELDS)
+            writer.writeheader()
+            writer.writerow({**row, "repo": "a/b", "stratum": "small", "order": "3", "sample": "yes", "status": "done",
+                             "patterns_seconds": "40"})
+            writer.writerow({**row, "repo": "c/d", "stratum": "small", "order": "4", "sample": "yes", "status": "failed"})
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.dir.cleanup()
+
+    def again(self, patterns):
+        (self.out / "commits.tsv").write_text("nr\n" + "".join(f"{i}\n" for i in range(7)))
+        with mock.patch.object(run, "limited", patterns):
+            run.patterns_again(argparse.Namespace(jobs=1, memory=6, hours=None, only=None))
+        with run.RUNS.open(newline="") as f:
+            return {r["repo"]: r for r in csv.DictReader(f)}
+
+    def test_new_results_keep_the_commits_and_why_they_stopped(self):
+        def patterns(command, seconds, log, **options):
+            (self.out / "pairs.csv").write_text("new pairs")
+            (self.out / "patterns.html").write_text("x")
+            return 0, 5
+        rows = self.again(patterns)
+        self.assertEqual((self.out / "pairs.csv").read_text(), "new pairs")
+        self.assertEqual((rows["a/b"]["status"], rows["a/b"]["stopped"], rows["a/b"]["analysed_commits"]),
+                         ("done", "patterns_memory", "7"))
+        self.assertEqual((rows["a/b"]["patterns_seconds"], rows["a/b"]["patterns_seconds_before"]), ("5", "40"))
+        self.assertEqual((rows["a/b"]["sample"], rows["a/b"]["order"]), ("yes", "3"))
+        self.assertEqual(rows["c/d"]["status"], "failed")  # only successes run again
+        self.assertFalse((self.out / "before-again").exists())
+
+    def test_a_failure_puts_the_earlier_results_back(self):
+        def patterns(command, seconds, log, **options):
+            return -9, 5  # killed for its memory
+        rows = self.again(patterns)
+        self.assertEqual((self.out / "pairs.csv").read_text(), "old pairs")
+        self.assertEqual((rows["a/b"]["status"], rows["a/b"]["patterns_again"]), ("done", "patterns_out_of_memory"))
+        self.assertEqual(run.json.loads((self.out / "run.json").read_text())["patterns_seconds"], 40)
+
+class PaperTables(unittest.TestCase):
+    def test_the_sample_is_the_shortest_prefix_with_the_successes_counted(self):
+        import paper_tables
+        runs = [{"repo": f"{s}/{i}", "stratum": s, "order": str(i), "sample": "yes" if i < 5 else "extra",
+                 "status": "failed" if i == 2 else "done"} for s in paper_tables.STRATA for i in range(1, 8)]
+        runs.append({"repo": "small/x", "stratum": "small", "order": "0", "sample": "excluded", "status": "unavailable"})
+        with mock.patch.object(paper_tables, "COUNTED", {"small": 2, "medium": 3, "large": 4}):
+            prefixes = paper_tables.draw(runs)
+        self.assertEqual([r["order"] for r in prefixes["small"]], ["1", "2", "3"])  # the failure is replaced
+        self.assertEqual([r["order"] for r in prefixes["large"]], ["1", "2", "3", "4", "5"])  # an extra fills the sample
+        with mock.patch.object(paper_tables, "COUNTED", {"small": 9, "medium": 1, "large": 1}), \
+                self.assertRaises(SystemExit):
+            paper_tables.draw(runs)
+
+    def test_307_repositories(self):
+        import paper_tables
+        self.assertEqual(sum(paper_tables.COUNTED.values()), 307)
+
+    def test_outcome_in_the_order_of_outcome_rsc(self):
+        import paper_tables
+        base = {"versions": "3", "late_propagation": "0", "divergence": "0", "boilerplate": "0", "stopped_being_clones": "0",
+                "separate_changes": "0", "separate_unseen": "0", "together_changes": "0"}
+        self.assertEqual(paper_tables.outcome({**base, "versions": "1", "late_propagation": "1"}), "not_followed")
+        self.assertEqual(paper_tables.outcome({**base, "boilerplate": "1", "stopped_being_clones": "1", "separate_changes": "1"}),
+                         "boilerplate")
+        self.assertEqual(paper_tables.outcome({**base, "stopped_being_clones": "1", "separate_changes": "2"}),
+                         "stopped_being_clones")
+        self.assertEqual(paper_tables.outcome({**base, "separate_changes": "1", "separate_unseen": "1"}), "inconsistent_only")
+        self.assertEqual(paper_tables.outcome({**base, "separate_unseen": "1", "together_changes": "1"}), "other")
+        self.assertEqual(paper_tables.outcome({**base, "together_changes": "1"}), "consistent_only")
+        self.assertEqual(paper_tables.outcome(base), "unchanged")
 
 def some_lineages():
     """Three lineages, as OmniCCG makes them, with several versions per commit."""

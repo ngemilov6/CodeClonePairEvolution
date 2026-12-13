@@ -12,6 +12,7 @@ import Outcome;
 import Periods;
 import lang::json::IO;
 import Fixtures;
+import Commits;
 
 int main(list[str] args) {
   // late propagation
@@ -76,6 +77,13 @@ int main(list[str] args) {
   check("outcome: inconsistent only", outcome(p1(lone), {}) == "inconsistent_only");
   check("outcome: boiler-plating goes before consistent only", outcome(p1(bp), {}) == "boilerplate");
   check("outcome: consistent only", outcome(p1(far), {}) == "consistent_only");
+  bpLone = [ab(1,A0,B0), ab(2,A1,B1), ab(3,"q = 5 ;",B1)];
+  check("outcome: boiler-plating goes before inconsistent only", separateSteps(p1(bpLone)) != [] && outcome(p1(bpLone), {}) == "boilerplate");
+  bpApart = [ab(1,A0,B0), ab(2,A1,B1), ab(3,A1,B1)];
+  dBpApart = allClones(bpApart); dBpApart["c3"] = apart(A1, B1);
+  hBpApart = hs(bpApart, dBpApart)[0];
+  check("outcome: boiler-plating goes before stopped being clones", stoppedBeingClones(hBpApart) && outcome(hBpApart, {}) == "boilerplate");
+  check("outcome: stopped being clones goes before inconsistent only", separateSteps(hs(twice, dNo)[0]) != [] && outcome(hs(twice, dNo)[0], {}) == "stopped_being_clones");
   check("outcome: unchanged", outcome(p1([ab(1,"a","b"), ab(2,"a","b")]), {}) == "unchanged");
   back = [ab(1,"a","b"), ab(2,"a","b"), ab(3,"a2","b"), ab(4,"a3","b")];
   dBack = allClones(back); dBack["c2"] = apart("a", "b");
@@ -86,6 +94,10 @@ int main(list[str] args) {
   check("outcome: changed only while not a clone pair is other", outcome(hs(lateOnly, dLateOnly)[0], {}) == "other");
   check("csv quoting", csvField("a,\"b") == "\"a,\"\"b\"" && csvField(3) == "3");
   check("row has every column", size(row(0, p1(late), {}, 3)) == size(COLUMNS));
+  commits = [commitInfo(n, "c<n>", "", 2, 1) | n <- [1..6]];
+  cc = cloneCommitRows(commits, [p1(late), p1(bp)]);
+  check("clone commits: one row per analysed commit", [r[0] | r <- cc] == [1, 2, 3, 4, 5]);
+  check("clone commits: changed, together, separately", [r[2..] | r <- cc] == [[0,0,0], [2,1,1], [1,0,1], [0,0,0], [0,0,0]]);
   // content: a change of layout is no change
   cos = [ab(1,"x = 1 ;","y = 1 ;"), ab(2,"x  =  1 ;","y = 1 ;"), ab(3,"x = 2 ;","y = 1 ;")];
   check("a change of layout is no change", !changedA(p1(cos), 0) && changedA(p1(cos), 1) && cosmeticChanges(p1(cos)) == 1);

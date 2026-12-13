@@ -28,10 +28,10 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-OUTCOMES = {"unchanged": "Unchanged", "consistent_only": "Changed together only", "boilerplate": "Boiler-plating",
-            "inconsistent_only": "Inconsistent change only", "divergence": "Divergence",
-            "late_propagation": "Late propagation", "stopped_being_clones": "Stopped being clones",
-            "other": "Other"}
+# In the order Outcome.rsc gives them.
+OUTCOMES = {"late_propagation": "Late propagation", "divergence": "Divergence", "boilerplate": "Boiler-plating",
+            "stopped_being_clones": "Stopped being clones", "inconsistent_only": "Inconsistent change only",
+            "other": "Other", "consistent_only": "Changed together only", "unchanged": "Unchanged"}
 MIN_PAIRS = 10  # a repository with fewer pairs gives no meaningful percentages
 BLUE, INK, MUTED, GRID = "#257de0", "#191919", "#666666", "#e7e7e7"
 RAMP = LinearSegmentedColormap.from_list("blue", ["#ffffff", "#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e"])

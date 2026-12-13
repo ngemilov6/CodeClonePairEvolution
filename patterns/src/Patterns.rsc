@@ -3,7 +3,7 @@ module Patterns
 // Detects the clone patterns per clone pair in OmniCCG's ccg_data.xml, using
 // the NiCad pairs (pairs/), the copies' tokens (code.tsv) and the analysed
 // commits (commits.tsv) that clone_evo.py saves, prints them, and writes
-// patterns.html, pairs.csv and periods.csv next to them.
+// patterns.html, pairs.csv, periods.csv and clone_commits.csv next to them.
 //
 //   java -jar rascal-shell-stable.jar Patterns <results-folder>   (run from patterns/)
 import IO;
@@ -83,6 +83,7 @@ int detectPatterns(list[str] args) {
     periodsOf = [periods(h, large, ending(h, maxNr) == "alive", MIN_SEPARATE_CHANGES) | h <- pairs];
     writePairs(results, pairs, large, maxNr, periodsOf);
     writePeriods(results, pairs, periodsOf, (c.nr : c.date | c <- analysed));
+    writeCloneCommits(results, analysed, pairs);
     changes = [c | i <- [0..size(pairs)], c <- patternChanges(pairs[i].lineages[0], pairs[i], periodsOf[i], ending(pairs[i], maxNr))];
 
     bool has(int i, str pattern) = any(p <- periodsOf[i], p.pattern == pattern);

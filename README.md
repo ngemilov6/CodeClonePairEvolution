@@ -87,6 +87,7 @@ They go to `<repo-dir>/clone-results/`, or to `--out DIR`:
 | `skipped.txt` | the commits NiCad failed on, if any; they don't count for any pair |
 | `patterns.html` | the report |
 | `pairs.csv` | one row per clone pair: its changes, patterns, the sequence of its patterns, how its history ends, and its outcome |
+| `clone_commits.csv` | per analysed commit: how many followed clone pairs changed in it, together and separately |
 | `periods.csv` | one row per period in which a pair showed a pattern: which, from which commit to which (number, hash, date), and how many changes make it |
 
 Git will list `clone-results/` in the analysed repository as untracked. Add it to that repository's `.gitignore` if you don't want to see it.
@@ -164,7 +165,7 @@ The detection prints **how patterns change**: each period followed by the next, 
 
 ### Outcomes
 
-In `pairs.csv` each pair also has one outcome, the first that applies, so that the outcomes of all pairs add up to 100%: `not_followed` (seen in only one version), `late_propagation`, `divergence`, `stopped_being_clones`, `inconsistent_only`, `boilerplate`, `other` (one copy changed, but only while the two weren't a clone pair), `consistent_only`, `unchanged`.
+In `pairs.csv` each pair also has one outcome, the first that applies, so that the outcomes of all pairs add up to 100%: `not_followed` (seen in only one version), `late_propagation`, `divergence`, `boilerplate`, `stopped_being_clones`, `inconsistent_only`, `other` (one copy changed, but only while the two weren't a clone pair), `consistent_only`, `unchanged`. The patterns come first, so that a pair kept in step by hand isn't hidden by one stray separate change or by drifting apart later; then how the history ends, before `inconsistent_only`, because a separate change is usually what ends a clone pair (on 11 repositories, 1,006 of 1,077 pairs that stopped being clones had one). `inconsistent_only` is what is left of the separate changes: almost always a single one (96%), never propagated.
 
 ### Reading the report
 
@@ -202,6 +203,7 @@ python3 experiments/sample.py               # the draw order of every repository
 .venv/bin/python experiments/run.py --target 3   # one per stratum, to try it out
 .venv/bin/python experiments/run.py --part 1/2   # only half of them; --part 2/2 on a second machine
 .venv/bin/python experiments/rq1.py         # RQ1: tables and figures in experiments/rq1/
+.venv/bin/python experiments/paper_tables.py   # the paper's numbers and tables: paper/document/results.tex, tables.tex
 ```
 
 **The sample.** The population studied is the 1,515 repositories of `repos_combined.json` (2,365, from the GitHub search) with at least 90% Java code (`new_filter.csv`, which also gives each one's Java percentage and size). It is split into three equally large strata (terciles) by number of commits in 2016–2019: 200–648, 650–1,557 and 1,559 or more, 505 repositories each. Each stratum has a random draw order (`order` in `sample.csv`) that keeps the one the experiment began with (terciles of all 2,365), so that its results count: repositories that were in the same stratum then keep that order, and the 41 that were in a neighbouring one are put in at random places. `run.py` analyses each stratum in that order until `--target` repositories (default 307, as Cochran's formula gives for 95% confidence and a 5% margin of error on 1,515 repositories, rounded up to 103 per stratum) have succeeded: the stratum's sample is the shortest prefix of its draw order with 103 successes. A repository that fails is thus replaced by the next one in the draw order, and the run waits for slow ones, so that the sample doesn't depend on which finish first. Replacing failures still favours repositories that the tool can analyse, mostly smaller ones: report how many were tried and failed per stratum (`run.py` prints it at the end, `runs.csv` has every repository). A repository that no longer exists, has no Java code before 2020 or can't be cloned is excluded; it isn't part of the population studied.
@@ -211,6 +213,10 @@ python3 experiments/sample.py               # the draw order of every repository
 **Memory.** Each repository gets at most `--memory GB` (default 12), without swap, so that a job that needs more is stopped instead of slowing down the machine (systemd, `systemd-run --user`; without it there is no limit, and on a cluster the scheduler's applies). Java gets three quarters of it. A job short of memory keeps what it can: `clone_evo.py` stops before the next commit once it holds three quarters of it (`--stop-at-memory`) and keeps the commits analysed until then. If the job is still killed, or the pattern detection runs out of memory, the repository is analysed again on only its first commits (`--first`): one fewer than it got through, or half as many after the pattern detection, until it fits. Such a repository counts as succeeded, with part of its history.
 
 **`runs.csv`** records what happened to each repository reached, as soon as it ends: its `order`; whether it is in the `sample` (`yes`, `extra`, `excluded`; `yes` already for the repositories a stratum still needs); its status (`done`, `no_clones`, `out_of_memory`, `timeout`, `failed`, `all_commits_skipped`, these with `patterns_` in front if the pattern detection had the problem, or why it was excluded); `analysed_commits` and, if that is not all, why it `stopped` (`memory`: clone_evo stopped itself; `patterns_memory`: rerun on fewer commits after the pattern detection ran out of memory); and `report` if only the report (`patterns.html`) failed, which for hundreds of thousands of pairs can run out of memory alone: the results (`pairs.csv`, `periods.csv`) were written whole before it, so the repository counts as done. `rq1.py` counts the succeeded repositories of the sample. Results and plans record the rule of which files are analysed (rule 2 leaves out test and generated code): `run.py` doesn't start while `results/` holds results of another rule; move those aside to keep them (`mv experiments/data/results experiments/data/results-rule1`, and `runs.csv`), or give `--again`. Plans of another rule are counted again from the same clones. Clones and results are in `experiments/data/`, which isn't in Git (`CLONE_EVO_DATA` puts them elsewhere, with `runs.csv` next to them).
+
+`--patterns-again` runs only the pattern detection again on every repository of `runs.csv`'s sample that succeeded, the slowest first, on the genealogy it has, so on the same commits; for example after a change of a rule in `patterns/`. If it fails, for example out of memory, the earlier results are put back and `runs.csv` says so in `patterns_again`.
+
+**The paper** counts exactly 307 repositories, as Cochran's formula gives: per stratum the shortest prefix of the draw order with 102 (small), 103 (medium) and 102 (large) successes (`COUNTED` in `experiments/paper_tables.py`); the run analysed up to 103 per stratum. The tables don't split by stratum. Each pair's outcome is computed again from its `pairs.csv` columns in `Outcome.rsc`'s order, so results from before that order give the same tables.
 
 `--part K/N` splits the sample over N machines: each takes the repositories at positions K, K + N, ... of every stratum, so its replacements come from its own part; give each its share of `--target`. Each machine writes its own `runs.csv`; combine them afterwards.
 
@@ -248,7 +254,7 @@ patterns/           the Rascal project
   report.html             the report's template
   pom.xml                 Maven setup for the Rascal project
 experiments/        sample.py: the draw order; run.py and schedule.py: running it until the target;
-                    rq1.py: RQ1; calibration/ of the "same edit" test
+                    rq1.py: RQ1; paper_tables.py: the paper's numbers and tables; calibration/ of the "same edit" test
 tests/              tests of clone_evo.py and experiments/
 select_repos.py     selects candidate repositories with GitHub's GraphQL API
 bruno_script.js     selects candidate repositories with GitHub's REST API (runs inside Bruno)

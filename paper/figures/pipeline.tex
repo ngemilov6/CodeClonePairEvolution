@@ -1,10 +1,9 @@
-% The study's pipeline: from the GitHub search to RQ1.
+% The study's pipeline: from the GitHub search to the research questions.
 % \input{figures/pipeline} inside a figure* environment. Needs in the preamble:
 %   \usepackage{tikz}
 %   \usetikzlibrary{shapes.geometric, arrows.meta, positioning, fit, backgrounds, shadows, calc}
 %
-% Counts. TODO: \nSample is the target; update it to the succeeded repositories in
-% runs.csv when the run ends.
+% Counts: the paper defines \nSample as the repositories that succeeded (results.tex).
 \providecommand\nCandidates{1,515}
 \providecommand\nSample{309}
 
@@ -76,7 +75,7 @@
 \node[step=24mm, left=10mm of div] (follow) {Clone pair\\histories};
 \node[step=24mm, right=10mm of div] (periods) {Pattern periods\\and outcomes};
 \node[doc=24mm, right=11mm of periods, fill=pipeBox] (rq1)
-    {\textbf{RQ1: prevalence}\\\textbf{of the patterns}};
+    {\textbf{RQ1--RQ3:}\\clone pairs, patterns\\and transitions};
 
 \foreach \p in {lp, div, bp} \draw[->] (follow.east) -- (\p.west);
 \foreach \p in {lp, div, bp} \draw[->] (\p.east) -- (periods.west);

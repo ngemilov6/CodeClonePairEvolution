@@ -57,7 +57,7 @@ PATTERN_TIMEOUT = None
 STOP_AT = 0.75  # clone_evo.py stops above this share of its job's memory
 RUN_FIELDS = ["repo", "stratum", "order", "role", "sample", "status", "analysed_commits", "stopped", "report", "head", "commits",
               "java_files", "first_commit_date", "last_commit_date", "skipped_commits", "omniccg_seconds",
-              "patterns_seconds", "detail"]
+              "patterns_seconds", "detail", "patterns_again", "patterns_seconds_before"]
 # Never ask for a password (a deleted repository looks private), and skip large files.
 GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
 RUNNING = {}  # repository (or process id) -> its job's process now running
@@ -239,6 +239,8 @@ def analyse(plan, hours, memory, max_commits, only_patterns=False, first=None, r
     if only_patterns:
         before = finished(repo)
         run = {**plan, "omniccg_seconds": before.get("omniccg_seconds")}
+        for stale in ("report", "detail"):  # of the earlier pattern detection
+            run.pop(stale, None)
     else:
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
@@ -265,7 +267,7 @@ def analyse(plan, hours, memory, max_commits, only_patterns=False, first=None, r
         if status:
             run["status"] = status
         else:
-            for old in ("pairs.csv", "periods.csv", "patterns.html"):  # only what this run writes counts
+            for old in ("pairs.csv", "periods.csv", "patterns.html", "clone_commits.csv"):  # only what this run writes counts
                 (out / old).unlink(missing_ok=True)
             log.flush()
             start = log.tell()
@@ -289,7 +291,8 @@ def analyse(plan, hours, memory, max_commits, only_patterns=False, first=None, r
         return {**plan, "status": "stopped"}
     run["analysed_commits"] = max(lines(out / "commits.tsv") - 1, 0)
     stopped = (out / "stopped.txt").read_text().split("\t", 1)[0] if (out / "stopped.txt").exists() else ""
-    run["stopped"] = stopped or (reason if first else "")
+    # Again only the pattern detection: the commits are those of before, and so is why they stopped.
+    run["stopped"] = stopped or (reason if first else "") or (run.get("stopped") or "" if only_patterns else "")
     run["skipped_commits"] = lines(out / "skipped.txt")
     run["rule"] = clone_evo.RULE
     if run["status"] not in ("done", "no_clones"):
@@ -551,6 +554,78 @@ def run_only(rows, args) -> int:
     return 0
 
 
+KEPT = ("run.json", "pairs.csv", "periods.csv", "patterns.html")
+
+
+def detect_again(run_row: dict, memory, hours) -> dict:
+    """The pattern detection again on a repository that succeeded, on the
+    genealogy it has (so on the same commits), for example after a change of a
+    rule in patterns/. If that fails, the earlier results are put back, so that a
+    success stays one: the run then says "patterns_again" and why it failed."""
+    repo = run_row["repo"]
+    out = DATA / "results" / folder(repo)
+    before = finished(repo)
+    saved = out / "before-again"
+    shutil.rmtree(saved, ignore_errors=True)
+    saved.mkdir()
+    for name in KEPT:
+        if (out / name).exists():
+            shutil.copy2(out / name, saved / name)
+    try:
+        result = analyse({**before, "patterns_seconds_before": before.get("patterns_seconds")}, hours, memory, None,
+                         only_patterns=True)
+    except Exception as e:
+        result = {"status": "failed: " + repr(e)[:200]}
+    if result["status"] == "done" and not result.get("report"):
+        shutil.rmtree(saved)
+        return result
+    failed = result["status"] if result["status"] != "done" else result["report"]
+    for name in KEPT:
+        if (saved / name).exists():
+            shutil.copy2(saved / name, out / name)
+    (out / "clone_commits.csv").unlink(missing_ok=True)
+    shutil.rmtree(saved)
+    restored = {**before, "patterns_again": failed}
+    (out / "run.json").write_text(json.dumps(restored))
+    return restored
+
+
+def patterns_again(args) -> int:
+    """--patterns-again: the pattern detection again on every repository of the
+    sample (and the extras) that succeeded, by runs.csv, the slowest first."""
+    with RUNS.open(newline="") as f:
+        previous = list(csv.DictReader(f))
+    todo = [r for r in previous if r["sample"] in ("yes", "extra") and r["status"] in ("done", "no_clones")
+            and finished(r["repo"]) and (DATA / "results" / folder(r["repo"]) / "ccg_data.xml").exists()]
+    if args.only:
+        todo = [r for r in todo if r["repo"] in args.only]
+    todo.sort(key=lambda r: -float(r["patterns_seconds"] or 0))
+    print(f"Pattern detection again on {len(todo)} repositories, {args.jobs} at a time", flush=True)
+    rows = {r["repo"]: r for r in previous}
+
+    def one(row):
+        try:
+            result = detect_again(row, args.memory, args.hours)
+        except Exception as e:  # one repository must not stop the others
+            result = {**row, "patterns_again": "failed: " + repr(e)[:200]}
+        print(f"{time.strftime('%H:%M')} {row['repo']}: {result.get('patterns_again') or result['status']} "
+              f"({result.get('patterns_seconds', '?')} s)", flush=True)
+        return result
+
+    def record(result):
+        rows[result["repo"]] = {**rows[result["repo"]], **{k: v for k, v in result.items() if k in RUN_FIELDS}}
+        with RUNS.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=RUN_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows.values())
+    try:
+        run_in_parallel(todo, args.jobs, one, record)
+    except KeyboardInterrupt:
+        stop_jobs()
+        raise
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--plan", action="store_true", help="only clone and count the first ones, and estimate the time")
@@ -569,6 +644,9 @@ def main() -> int:
     parser.add_argument("--again", action="store_true", help="also run finished repositories again")
     parser.add_argument("--retry", action="store_true",
                         help="give the repositories that failed in an earlier run one more try")
+    parser.add_argument("--patterns-again", action="store_true",
+                        help="only the pattern detection again, on every repository of runs.csv's sample that succeeded "
+                             "(with --only: of those, only these); keeps the earlier results if it fails")
     args = parser.parse_args()
 
     with (HERE / "sample.csv").open(newline="") as f:
@@ -578,6 +656,8 @@ def main() -> int:
     if args.plan:
         return plan_only(rows, args)
     refuse_other_rules(args.again)
+    if args.patterns_again:
+        return patterns_again(args)
     if args.only:
         return run_only(rows, args)
     run_experiment(rows, args)
